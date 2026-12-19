@@ -1,0 +1,66 @@
+{
+	"geode": "6.0.0",
+	"gd": {
+		"win": "2.2091",
+		"android": "2.2091",
+		"mac": "2.2091",
+		"ios": "2.2091"
+	},
+	"id": "itzapril28.playstation-ui",
+	"name": "PSP XMB Menu",
+	"version": "v1.0.0",
+	"developer": "ItzApril28",
+	"description": "A native Geometry Dash recreation of the Sony PSP XrossMediaBar, with bundled PSP XMB icons and sound cues, optional local overrides, and safe procedural fallbacks.",
+	"dependencies": {
+		"geode.node-ids": ">=v1.23.3"
+	},
+	"resources": {
+		"files": [
+			"resources/*.ogg",
+			"resources/png/*.png"
+		]
+	},
+	"settings": {
+		"entry-mode": {
+			"type": "string",
+			"name": "Entry Mode",
+			"description": "How the PSP XMB menu is opened. 'Replace Main Menu' opens the PSP startup and XMB right after loading. 'PSP Button' adds a button to the main menu. 'Disabled' turns the mod's menu off without unloading it.",
+			"default": "Replace Main Menu",
+			"one-of": [
+				"PSP Button",
+				"Replace Main Menu",
+				"Disabled"
+			]
+		},
+		"black-loading-screen": {
+			"type": "bool",
+			"name": "Black Loading Screen",
+			"description": "Render Geometry Dash's initial loading screen as pure black before the PSP startup plays (only in Replace Main Menu mode).",
+			"default": true
+		},
+		"play-boot-animation": {
+			"type": "bool",
+			"name": "Play Startup Animation",
+			"description": "Play the PSP coldboot sequence (black screen, text & light streaks, then blue wave reveal) when entering the XMB after loading.",
+			"default": true
+		},
+		"boot-text": {
+			"type": "string",
+			"name": "Startup Text",
+			"description": "Text displayed on the black coldboot screen before the wave transitions in. Overridden if ui/boot_logo.png exists.",
+			"default": "Sony Computer Entertainment"
+		},
+		"clock-24h": {
+			"type": "bool",
+			"name": "24-Hour Clock",
+			"description": "Use a 24-hour clock in the top-right HUD. When off, the HUD uses a 12-hour clock with AM/PM.",
+			"default": false
+		},
+		"play-sfx": {
+			"type": "bool",
+			"name": "Play Sound Cues",
+			"description": "Play the bundled PSP startup and navigation sounds (intro/up/down/cancel) plus optional local WAV overrides from psp_xmb/sfx. Missing or invalid audio is silently ignored.",
+			"default": true
+		}
+	}
+}

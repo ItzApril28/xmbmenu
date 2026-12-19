@@ -1,0 +1,44 @@
+# Build folders
+build/
+build-*/
+/cmake-build-*/
+out/
+
+# Visual Studio Code
+.vscode/
+.history/
+*.code-workspace
+
+# Visual Studio
+.vs/
+
+# CLion
+.idea/
+
+# Zed
+.zed/
+
+# Sublime Text
+*.sublime-workspace
+
+# CMake presets
+CMakeUserPresets.json
+
+# MacOS
+.DS_Store/
+
+# Other
+.cache/
+__pycache__/
+
+# Local firmware / converted PSP resources (never commit or bundle these)
+/EBOOT.PBP
+/PSP_*.PBP
+/psp_work/
+/psp_extract/
+/psp_661/
+/psp_xmb/
+/rco_*/
+/psp_xmb_assets/
+/ConvertedAssets/
+cmake-log.txt

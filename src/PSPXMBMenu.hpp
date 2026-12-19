@@ -1,0 +1,257 @@
+#pragma once
+
+#include "XMBAssetLoader.hpp"
+#include "XMBBootNode.hpp"
+#include "XMBWaveNode.hpp"
+
+#include <Geode/Geode.hpp>
+#include <cocos2d.h>
+
+#include <string>
+#include <vector>
+
+namespace pspxmb {
+
+void suppressNextMainMenuRedirect();
+bool consumeMainMenuRedirectSuppression();
+
+void markColdBootPending();
+bool consumeColdBootPending();
+bool isColdBootPending();
+
+class PSPXMBMenu final : public cocos2d::CCLayer {
+public:
+  static cocos2d::CCScene *scene(bool playBoot = false);
+  static PSPXMBMenu *create(bool playBoot = false);
+
+  bool init() override;
+  bool initWithBoot(bool playBoot);
+  void onEnter() override;
+  void onExit() override;
+  void update(float dt) override;
+
+  void keyDown(cocos2d::enumKeyCodes key, double timestamp) override;
+  void keyBackClicked() override;
+
+  bool ccTouchBegan(cocos2d::CCTouch *touch, cocos2d::CCEvent *event) override;
+  void ccTouchMoved(cocos2d::CCTouch *touch, cocos2d::CCEvent *event) override;
+  void ccTouchEnded(cocos2d::CCTouch *touch, cocos2d::CCEvent *event) override;
+  void ccTouchCancelled(cocos2d::CCTouch *touch,
+                        cocos2d::CCEvent *event) override;
+
+  cocos2d::CCPoint pspToScreen(float pspX, float pspY) const;
+  float pspScale() const { return m_scale; }
+
+private:
+  PSPXMBMenu() = default;
+
+  enum class Action {
+    OfficialLevels,
+    SearchOnline,
+    CreatorHub,
+    IconGarage,
+    OpenProfile,
+    PlayerInfo,
+    SetTheme,
+    GameOptions,
+    ReloadAssets,
+    ReplayStartup,
+    About,
+    ExitMenu,
+  };
+
+  struct ItemDef {
+    std::string id;
+    std::string label;
+    std::string subtitle;
+    std::string argument;
+    Action action = Action::About;
+  };
+
+  struct CategoryDef {
+    std::string id;
+    std::string label;
+    std::string iconName;
+    std::vector<ItemDef> items;
+  };
+
+  struct ShadowedLabel {
+    cocos2d::CCLabelBMFont *fg = nullptr;
+    cocos2d::CCLabelBMFont *shadow = nullptr;
+    float shadowOffsetPx = 1.0f;
+
+    void setAnchorPoint(cocos2d::CCPoint const &anchor);
+    void setPosition(cocos2d::CCPoint const &pos);
+    void setColor(cocos2d::ccColor3B const &color);
+    void setOpacity(GLubyte opacity);
+    void setVisible(bool visible);
+    float widthPx() const;
+  };
+
+  struct CategoryVisual {
+    cocos2d::CCNode *iconRoot = nullptr;
+    cocos2d::CCDrawNode *fgDraw = nullptr;
+    cocos2d::CCDrawNode *shadowDraw = nullptr;
+    cocos2d::CCSprite *spriteIcon = nullptr;
+    std::string iconName;
+    float lastAlpha = -1.0f;
+    ShadowedLabel label;
+  };
+
+  struct ItemVisual {
+    cocos2d::CCNode *root = nullptr;
+    ShadowedLabel label;
+    cocos2d::CCDrawNode *badge = nullptr;
+    cocos2d::ccColor3B badgeColor{};
+    bool hasBadge = false;
+    float badgeLastAlpha = -1.0f;
+    float badgeWidthPx = 0.0f;
+    float yCurrent = 0.0f;
+    float yTarget = 0.0f;
+    float alphaCurrent = 1.0f;
+    float alphaTarget = 1.0f;
+    bool slotVisible = false;
+    bool slotActive = false;
+  };
+
+  void buildDefinitions();
+  void loadThemeSelection();
+  void rebuildAll();
+  void rebuildItemVisuals();
+  void clearVisualPointers();
+
+  void refreshTransform();
+  cocos2d::CCPoint pspToNativePoint(float pspX, float pspY) const;
+  float submenuTextXNative() const;
+
+  ShadowedLabel createShadowedLabel(cocos2d::CCNode *parent, int zOrder,
+                                    std::string const &text, float nativeHeight,
+                                    float maxWidthNative = 0.0f);
+  void applyShadowedLabelMetrics(ShadowedLabel &sLabel, std::string const &text,
+                                 float nativeHeight,
+                                 float maxWidthNative = 0.0f);
+
+  void drawIconGeometry(cocos2d::CCDrawNode *draw, std::string const &iconName,
+                        cocos2d::ccColor4F const &color);
+  void drawSubmenuIconGeometry(cocos2d::CCDrawNode *draw,
+                               std::string const &categoryId,
+                               cocos2d::ccColor4F const &color);
+  void updateActiveSubmenuIcon();
+  void updateActiveSubmenuIconOpacity();
+
+  void startColdBoot();
+  void updateColdBoot(float dt);
+  void skipColdBoot();
+  void finishColdBoot();
+  void applyUiReveal();
+
+  void buildBackground();
+  void buildNativeLayers();
+  void buildCategoryVisuals();
+  void buildItemVisuals();
+  void buildChrome();
+  void buildHud();
+  void buildSubtitle();
+
+  void layoutItemContent(ItemVisual &visual, ItemDef const &item);
+  void updateItemTargets(bool snap);
+  void updateActiveItemStyle();
+  void updateCategoryVisuals(float dt);
+  void updateItemVisuals(float dt);
+  void updateThemeMarkers();
+
+  std::string displayLabelFor(ItemDef const &item) const;
+  std::string selectedThemeLabel() const;
+  cocos2d::ccColor3B themeBaseColorFor(std::string const &themeId) const;
+  ThemeColors computeThemeColors() const;
+  float batteryVisualWidthNative() const;
+
+  void beginModal(cocos2d::CCNode *modal);
+  void redrawBattery();
+  void applyThemeToVisuals();
+  void refreshHudAlignment();
+  void refreshClock(bool force);
+  void refreshBattery(bool force);
+  void refreshUsername();
+  void updateModalState();
+  bool isModalOpen() const;
+
+  void moveCategory(int delta);
+  void moveItem(int delta);
+  void setActiveCategory(int index, bool playSound);
+  void activateCurrentItem();
+  void handleBack();
+  void handleClickAt(cocos2d::CCPoint const &screenPoint);
+  void playSfx(std::string_view name);
+  void changeToScene(cocos2d::CCScene *nextScene);
+  void exitToMainMenu();
+  void reloadLocalAssets();
+  void applyThemeSelection(std::string const &themeId);
+  void openProfile();
+  void showPlayerInfo();
+  void showAbout();
+  void showNotLoggedInAlert();
+  void openOptions();
+  void finishExiting();
+
+  std::vector<CategoryDef> m_categories;
+  std::vector<int> m_itemIndexByCategory;
+  int m_activeCategory = 0;
+  int m_activeItem = 0;
+  float m_displayCategory = 0.0f;
+  float m_pulseTime = 0.0f;
+  std::string m_themeId = "classic";
+  ThemeColors m_themeColors{};
+
+  XMBAssetLoader *m_loader = nullptr;
+  bool m_exiting = false;
+  cocos2d::CCSize m_winSize{};
+  float m_scale = 1.0f;
+  float m_originX = 0.0f;
+  float m_originY = 0.0f;
+  float m_clockAccumulator = 0.0f;
+  float m_batteryAccumulator = 0.0f;
+  float m_batteryLevel = 0.8f;
+  bool m_batteryCharging = false;
+  std::string m_lastClockText;
+  bool m_hasTouched = false;
+  cocos2d::CCPoint m_touchStart;
+  int m_modalTag = 0;
+  bool m_modalInputSuspended = false;
+
+  XMBBootNode *m_bootNode = nullptr;
+  bool m_bootActive = false;
+  bool m_bootSfxPlayed = false;
+  float m_bootTime = 0.0f;
+  float m_uiReveal = 1.0f;
+  float m_lastSubIconReveal = -1.0f;
+  float m_lastBatteryReveal = -1.0f;
+
+  cocos2d::CCLayerGradient *m_gradient = nullptr;
+  cocos2d::CCSprite *m_backdropSprite = nullptr;
+  XMBWaveNode *m_wave = nullptr;
+  cocos2d::CCNode *m_nativeLayer = nullptr;
+  cocos2d::CCNode *m_uiRoot = nullptr;
+
+  cocos2d::CCLayerColor *m_underlineBar = nullptr;
+  cocos2d::CCLayerColor *m_underlineShadow = nullptr;
+  cocos2d::CCNode *m_activeSubIconNode = nullptr;
+  cocos2d::CCDrawNode *m_activeSubIconShadow = nullptr;
+  cocos2d::CCDrawNode *m_activeSubIconFg = nullptr;
+  cocos2d::CCSprite *m_activeSubIconSprite = nullptr;
+  std::string m_activeSubIconCategoryId;
+  std::string m_activeSubIconKey;
+  cocos2d::CCDrawNode *m_batteryDraw = nullptr;
+  cocos2d::CCSprite *m_batterySprite = nullptr;
+  float m_batterySpriteScale = 1.0f;
+
+  ShadowedLabel m_subtitleLabel;
+  ShadowedLabel m_usernameLabel;
+  ShadowedLabel m_clockLabel;
+  ShadowedLabel m_legendLabel;
+
+  std::vector<CategoryVisual> m_categoryVisuals;
+  std::vector<ItemVisual> m_itemVisuals;
+};
+
+} // namespace pspxmb
