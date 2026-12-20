@@ -5,28 +5,45 @@
 #include <Geode/binding/FMODAudioEngine.hpp>
 #include <Geode/binding/GJAccountManager.hpp>
 #include <Geode/binding/GJGarageLayer.hpp>
+#include <Geode/binding/GJSearchObject.hpp>
 #include <Geode/binding/GameLevelManager.hpp>
 #include <Geode/binding/GameManager.hpp>
-#include <Geode/binding/GJSearchObject.hpp>
 #include <Geode/binding/LevelInfoLayer.hpp>
 #include <Geode/binding/LevelSearchLayer.hpp>
 #include <Geode/binding/MenuLayer.hpp>
+#include <Geode/binding/MusicDownloadManager.hpp>
 #include <Geode/binding/OptionsLayer.hpp>
 #include <Geode/binding/PlayLayer.hpp>
 #include <Geode/binding/ProfilePage.hpp>
+#include <Geode/binding/SongInfoObject.hpp>
 
 #include <Geode/cocos/include/ccMacros.h>
+#include <Geode/cocos/platform/CCFileUtils.h>
 #include <Geode/cocos/platform/CCGL.h>
+#if __has_include(<Geode/cocos/support/zip_support/ZipUtils.h>)
+#include <Geode/cocos/support/zip_support/ZipUtils.h>
+#define PSPXMB_HAS_ZIPUTILS 1
+#elif __has_include(<cocos2d/cocos/support/zip_support/ZipUtils.h>)
+#include <cocos2d/cocos/support/zip_support/ZipUtils.h>
+#define PSPXMB_HAS_ZIPUTILS 1
+#else
+#define PSPXMB_HAS_ZIPUTILS 0
+#endif
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #ifdef GEODE_IS_WINDOWS
 #include <windows.h>
@@ -44,6 +61,33 @@ constexpr int kModalTag = 0x50584D42; // 'PXMB'
 constexpr int kOnlinePageSize = 10;
 constexpr float kOnlineTimeoutSeconds = 15.0f;
 constexpr auto kOnlineCacheTTL = std::chrono::seconds(60);
+
+// Auto-download song tuning
+constexpr float kSongPollIntervalSeconds = 0.15f;
+constexpr float kSongInfoFallbackSeconds = 4.0f;
+constexpr float kSongStallTimeoutSeconds = 12.0f;
+constexpr float kSongNoProgressMaxSeconds = 20.0f;
+constexpr float kSongMaxElapsedSeconds = 45.0f;
+constexpr float kSongSkipUnlockSeconds = 0.35f;
+constexpr std::size_t kMaxPendingSongs = 16;
+constexpr std::size_t kMaxConcurrentSongs = 2;
+
+// Persistence keys (saved via Mod::get()->setSavedValue)
+constexpr char const *kPersistHasState = "persist-has-state";
+constexpr char const *kPersistActiveCategory = "persist-active-category";
+constexpr char const *kPersistGameSubmenu = "persist-game-submenu";
+constexpr char const *kPersistOfficialLastIndex = "persist-official-last-index";
+constexpr char const *kPersistSearchLastIndex = "persist-search-last-index";
+constexpr char const *kPersistOnlineTabId = "persist-online-tab-id";
+constexpr char const *kPersistOnlineTabLabel = "persist-online-tab-label";
+constexpr char const *kPersistOnlineReturnId = "persist-online-return-id";
+constexpr char const *kPersistOnlineSearchType = "persist-online-search-type";
+constexpr char const *kPersistOnlinePage = "persist-online-page";
+constexpr char const *kPersistOnlineItemIndex = "persist-online-item-index";
+constexpr char const *kPersistOnlineHasPageInfo =
+    "persist-online-has-page-info";
+constexpr char const *kPersistOnlineTotalLevels = "persist-online-total-levels";
+constexpr char const *kPersistOnlinePageSize = "persist-online-page-size";
 
 constexpr char const *kFallbackFont = "chatFont.fnt";
 constexpr char const *kThemeIdMonthly = "monthly";
@@ -103,6 +147,81 @@ constexpr OfficialLevelInfo kOfficialLevels[] = {
 bool s_suppressNextMainMenuRedirect = false;
 bool s_coldBootPending = false;
 
+// Per-instance gesture state kept in this translation unit so PSPXMBMenu.hpp
+// remains 100% ABI/header compatible with existing builds.
+struct GestureState {
+  enum class Axis { None, Horizontal, Vertical };
+
+  bool active = false;
+  bool locked = false;
+  bool edgeBackCandidate = false;
+  bool edgeBackTriggered = false;
+  bool skipSongOnTap = false;
+  Axis axis = Axis::None;
+
+  cocos2d::CCPoint startPos{};
+  cocos2d::CCPoint lastPos{};
+  float accumulated = 0.0f;
+  int stepsEmitted = 0;
+
+  float velocityX = 0.0f;
+  float velocityY = 0.0f;
+  std::chrono::steady_clock::time_point lastSampleTime{};
+  bool hasSampleTime = false;
+
+  bool inertiaActive = false;
+  float inertiaVelocity = 0.0f;
+  float inertiaAccumulated = 0.0f;
+};
+
+std::unordered_map<PSPXMBMenu const *, GestureState> &gestureStates() {
+  static std::unordered_map<PSPXMBMenu const *, GestureState> states;
+  return states;
+}
+
+GestureState &getGestureState(PSPXMBMenu const *menu) {
+  return gestureStates()[menu];
+}
+
+void resetGestureTouch(GestureState &g) {
+  g.active = false;
+  g.locked = false;
+  g.edgeBackCandidate = false;
+  g.edgeBackTriggered = false;
+  g.skipSongOnTap = false;
+  g.axis = GestureState::Axis::None;
+  g.accumulated = 0.0f;
+  g.stepsEmitted = 0;
+  g.velocityX = 0.0f;
+  g.velocityY = 0.0f;
+  g.hasSampleTime = false;
+}
+
+void stopGestureInertia(PSPXMBMenu const *menu) {
+  auto &states = gestureStates();
+  auto it = states.find(menu);
+  if (it != states.end()) {
+    it->second.inertiaActive = false;
+    it->second.inertiaVelocity = 0.0f;
+    it->second.inertiaAccumulated = 0.0f;
+  }
+}
+
+void cancelGesture(PSPXMBMenu const *menu, bool stopInertia = true) {
+  auto &states = gestureStates();
+  auto it = states.find(menu);
+  if (it != states.end()) {
+    resetGestureTouch(it->second);
+    if (stopInertia) {
+      it->second.inertiaActive = false;
+      it->second.inertiaVelocity = 0.0f;
+      it->second.inertiaAccumulated = 0.0f;
+    }
+  }
+}
+
+void eraseGestureState(PSPXMBMenu const *menu) { gestureStates().erase(menu); }
+
 float smoothstep(float edge0, float edge1, float x) {
   if (edge1 <= edge0)
     return x >= edge1 ? 1.0f : 0.0f;
@@ -119,6 +238,63 @@ int themeIndexFromId(std::string_view id) {
 }
 
 bool isValidThemeId(std::string_view id) { return themeIndexFromId(id) >= 0; }
+
+bool resolveOnlineTab(std::string_view tabId, std::string &outLabel,
+                      SearchType &outSearchType) {
+  if (tabId == "downloads") {
+    outLabel = "Downloads";
+    outSearchType = SearchType::Downloaded;
+    return true;
+  }
+  if (tabId == "likes") {
+    outLabel = "Likes";
+    outSearchType = SearchType::MostLiked;
+    return true;
+  }
+  if (tabId == "trending") {
+    outLabel = "Trending";
+    outSearchType = SearchType::Trending;
+    return true;
+  }
+  if (tabId == "recent") {
+    outLabel = "Recent";
+    outSearchType = SearchType::Recent;
+    return true;
+  }
+  if (tabId == "magic") {
+    outLabel = "Magic";
+    outSearchType = SearchType::Magic;
+    return true;
+  }
+  if (tabId == "awarded") {
+    outLabel = "Awarded";
+    outSearchType = SearchType::Awarded;
+    return true;
+  }
+  if (tabId == "followed") {
+    outLabel = "Followed";
+    outSearchType = SearchType::Followed;
+    return true;
+  }
+  if (tabId == "friends") {
+    outLabel = "Friends";
+    outSearchType = SearchType::Friends;
+    return true;
+  }
+  return false;
+}
+
+std::string persistItemKeyForCategory(std::string_view categoryId) {
+  return "persist-item-idx-" + std::string(categoryId);
+}
+
+template <typename ModType> void flushModData(ModType *mod) {
+  if (!mod)
+    return;
+  if constexpr (requires { mod->saveData(); }) {
+    (void)mod->saveData();
+  }
+}
 
 std::tm getLocalTime() {
   std::time_t now = std::time(nullptr);
@@ -144,6 +320,310 @@ cocos2d::ccColor3B mixRgb(cocos2d::ccColor3B a, cocos2d::ccColor3B b, float t) {
       mixChannel(a.g, b.g),
       mixChannel(a.b, b.b),
   };
+}
+
+int parseIntegerToken(std::string_view token) {
+  if (token.empty())
+    return 0;
+  std::string const text(token);
+  char *end = nullptr;
+  long const value = std::strtol(text.c_str(), &end, 10);
+  if (end == text.c_str())
+    return 0;
+  return static_cast<int>(value);
+}
+
+bool parseColorComponent(std::string_view token, int &out) {
+  if (token.empty())
+    return false;
+  std::string const text(token);
+  char *end = nullptr;
+  double const value = std::strtod(text.c_str(), &end);
+  if (end == text.c_str() || !std::isfinite(value))
+    return false;
+  out = static_cast<int>(std::clamp<long>(std::lround(value), 0L, 255L));
+  return true;
+}
+
+bool parseKeyedColor(std::string_view text, cocos2d::ccColor3B &out) {
+  int channels[3] = {-1, -1, -1};
+  std::size_t const size = text.size();
+  std::size_t pos = 0;
+  while (pos < size) {
+    std::size_t const keyEnd = text.find('_', pos);
+    if (keyEnd == std::string_view::npos)
+      break;
+    std::size_t const valueStart = keyEnd + 1;
+    std::size_t const valueEnd = text.find('_', valueStart);
+    std::string_view const key = text.substr(pos, keyEnd - pos);
+    std::string_view const value =
+        text.substr(valueStart, valueEnd == std::string_view::npos
+                                    ? size - valueStart
+                                    : valueEnd - valueStart);
+    int const keyIndex = parseIntegerToken(key);
+    if (keyIndex >= 1 && keyIndex <= 3) {
+      int channel = -1;
+      if (parseColorComponent(value, channel))
+        channels[keyIndex - 1] = channel;
+    }
+    if (valueEnd == std::string_view::npos)
+      break;
+    pos = valueEnd + 1;
+  }
+
+  if (channels[0] < 0 || channels[1] < 0 || channels[2] < 0)
+    return false;
+  out = cocos2d::ccColor3B{static_cast<GLubyte>(channels[0]),
+                           static_cast<GLubyte>(channels[1]),
+                           static_cast<GLubyte>(channels[2])};
+  return true;
+}
+
+bool parseColorChannels(std::string_view text, cocos2d::ccColor3B &background,
+                        bool &hasBackground, cocos2d::ccColor3B &ground,
+                        bool &hasGround) {
+  bool hasSecondaryGround = false;
+  cocos2d::ccColor3B secondaryGround{};
+  std::size_t const size = text.size();
+  std::size_t pos = 0;
+  while (pos <= size) {
+    std::size_t const separator = text.find('|', pos);
+    std::string_view const channel =
+        text.substr(pos, separator == std::string_view::npos
+                             ? size - pos
+                             : separator - pos);
+    int channelId = -1;
+    int channels[3] = {-1, -1, -1};
+
+    std::size_t channelPos = 0;
+    while (channelPos < channel.size()) {
+      std::size_t const keyEnd = channel.find('_', channelPos);
+      if (keyEnd == std::string_view::npos)
+        break;
+      std::size_t const valueStart = keyEnd + 1;
+      std::size_t const valueEnd = channel.find('_', valueStart);
+      std::string_view const key = channel.substr(channelPos, keyEnd - channelPos);
+      std::string_view const value =
+          channel.substr(valueStart, valueEnd == std::string_view::npos
+                                         ? channel.size() - valueStart
+                                         : valueEnd - valueStart);
+      int const keyId = parseIntegerToken(key);
+      if (keyId == 6) {
+        channelId = parseIntegerToken(value);
+      } else if (keyId >= 1 && keyId <= 3) {
+        int component = -1;
+        if (parseColorComponent(value, component))
+          channels[keyId - 1] = component;
+      }
+      if (valueEnd == std::string_view::npos)
+        break;
+      channelPos = valueEnd + 1;
+    }
+
+    if (channels[0] >= 0 && channels[1] >= 0 && channels[2] >= 0) {
+      cocos2d::ccColor3B const color{static_cast<GLubyte>(channels[0]),
+                                     static_cast<GLubyte>(channels[1]),
+                                     static_cast<GLubyte>(channels[2])};
+      if (channelId == 1000) {
+        background = color;
+        hasBackground = true;
+      } else if (channelId == 1001) {
+        ground = color;
+        hasGround = true;
+      } else if (channelId == 1009 && !hasSecondaryGround) {
+        secondaryGround = color;
+        hasSecondaryGround = true;
+      }
+    }
+
+    if (separator == std::string_view::npos)
+      break;
+    pos = separator + 1;
+  }
+
+  if (!hasGround && hasSecondaryGround) {
+    ground = secondaryGround;
+    hasGround = true;
+  }
+  return hasBackground || hasGround;
+}
+
+void parseLevelPreviewColors(std::string const &levelString,
+                             cocos2d::ccColor3B &background,
+                             bool &hasBackground, cocos2d::ccColor3B &ground,
+                             bool &hasGround) {
+  hasBackground = false;
+  hasGround = false;
+  if (levelString.empty())
+    return;
+
+  std::size_t const headerEnd = levelString.find(';');
+  std::string_view const header(
+      levelString.data(),
+      headerEnd == std::string::npos ? levelString.size() : headerEnd);
+
+  std::vector<std::string_view> tokens;
+  tokens.reserve(64);
+  std::size_t pos = 0;
+  while (pos <= header.size()) {
+    std::size_t const comma = header.find(',', pos);
+    tokens.push_back(header.substr(
+        pos, comma == std::string_view::npos ? header.size() - pos
+                                             : comma - pos));
+    if (comma == std::string_view::npos)
+      break;
+    pos = comma + 1;
+  }
+
+  bool hasChannelBackground = false;
+  bool hasChannelGround = false;
+  bool hasLegacyBackground = false;
+  bool hasLegacyGround = false;
+  int simpleBackground[3] = {-1, -1, -1};
+  int simpleGround[3] = {-1, -1, -1};
+  cocos2d::ccColor3B channelBackground{};
+  cocos2d::ccColor3B channelGround{};
+  cocos2d::ccColor3B legacyBackground{};
+  cocos2d::ccColor3B legacyGround{};
+
+  for (std::size_t i = 0; i + 1 < tokens.size();) {
+    std::string_view const key = tokens[i];
+    if (key.size() < 2 || key[0] != 'k') {
+      ++i;
+      continue;
+    }
+    std::string_view const value = tokens[i + 1];
+
+    if (key == "kS38") {
+      cocos2d::ccColor3B bg{};
+      cocos2d::ccColor3B gr{};
+      bool hasBg = false;
+      bool hasGr = false;
+      parseColorChannels(value, bg, hasBg, gr, hasGr);
+      if (hasBg) {
+        channelBackground = bg;
+        hasChannelBackground = true;
+      }
+      if (hasGr) {
+        channelGround = gr;
+        hasChannelGround = true;
+      }
+    } else if (key == "kS29") {
+      cocos2d::ccColor3B color{};
+      if (parseKeyedColor(value, color)) {
+        legacyBackground = color;
+        hasLegacyBackground = true;
+      }
+    } else if (key == "kS30") {
+      cocos2d::ccColor3B color{};
+      if (parseKeyedColor(value, color)) {
+        legacyGround = color;
+        hasLegacyGround = true;
+      }
+    } else if (key == "kS1" || key == "kS2" || key == "kS3") {
+      int component = -1;
+      if (parseColorComponent(value, component)) {
+        simpleBackground[key[2] - '1'] = component;
+      }
+    } else if (key == "kS4" || key == "kS5" || key == "kS6") {
+      int component = -1;
+      if (parseColorComponent(value, component)) {
+        simpleGround[key[2] - '4'] = component;
+      }
+    }
+    i += 2;
+  }
+
+  if (hasChannelBackground) {
+    background = channelBackground;
+    hasBackground = true;
+  } else if (hasLegacyBackground) {
+    background = legacyBackground;
+    hasBackground = true;
+  } else if (simpleBackground[0] >= 0 && simpleBackground[1] >= 0 &&
+             simpleBackground[2] >= 0) {
+    background = cocos2d::ccColor3B{
+        static_cast<GLubyte>(simpleBackground[0]),
+        static_cast<GLubyte>(simpleBackground[1]),
+        static_cast<GLubyte>(simpleBackground[2])};
+    hasBackground = true;
+  }
+
+  if (hasChannelGround) {
+    ground = channelGround;
+    hasGround = true;
+  } else if (hasLegacyGround) {
+    ground = legacyGround;
+    hasGround = true;
+  } else if (simpleGround[0] >= 0 && simpleGround[1] >= 0 &&
+             simpleGround[2] >= 0) {
+    ground = cocos2d::ccColor3B{static_cast<GLubyte>(simpleGround[0]),
+                                static_cast<GLubyte>(simpleGround[1]),
+                                static_cast<GLubyte>(simpleGround[2])};
+    hasGround = true;
+  }
+}
+
+cocos2d::ccColor3B previewFallbackColor(GJGameLevel *level, int levelId) {
+  cocos2d::ccColor3B base{24, 128, 224};
+  if (level) {
+    switch (static_cast<int>(level->m_difficulty)) {
+    case 0:
+      base = cocos2d::ccColor3B{0, 220, 255};
+      break;
+    case 1:
+      base = cocos2d::ccColor3B{0, 220, 110};
+      break;
+    case 2:
+      base = cocos2d::ccColor3B{255, 220, 56};
+      break;
+    case 3:
+      base = cocos2d::ccColor3B{255, 150, 42};
+      break;
+    case 4:
+      base = cocos2d::ccColor3B{255, 70, 90};
+      break;
+    case 5:
+      base = cocos2d::ccColor3B{180, 80, 255};
+      break;
+    case 6:
+    case 7:
+    case 8:
+    case 9:
+    case 10:
+      base = cocos2d::ccColor3B{145, 38, 60};
+      break;
+    default:
+      break;
+    }
+  }
+
+  // Subtle variation so levels that share a difficulty still get a distinct
+  // preview colour when their level data is not available locally.
+  if (levelId > 0) {
+    int const variant = levelId % 3;
+    if (variant == 1) {
+      base = mixRgb(base, cocos2d::ccColor3B{255, 255, 255}, 0.12f);
+    } else if (variant == 2) {
+      base = mixRgb(base, cocos2d::ccColor3B{0, 0, 0}, 0.12f);
+    }
+  }
+  return base;
+}
+
+ThemeColors previewThemeFromPalette(LevelPreviewPalette const &palette) {
+  cocos2d::ccColor3B const white{255, 255, 255};
+  cocos2d::ccColor3B const deepShade{4, 8, 18};
+  ThemeColors colors;
+  colors.base = palette.background;
+  colors.top = mixRgb(palette.background, deepShade, 0.58f);
+  colors.bottom = mixRgb(palette.background, palette.ground, 0.35f);
+  colors.bottom = mixRgb(colors.bottom, white, 0.10f);
+  colors.waveA = mixRgb(palette.background, white, 0.55f);
+  colors.waveB = mixRgb(palette.ground, white, 0.55f);
+  colors.accent = mixRgb(palette.background, white, 0.45f);
+  colors.monthlyFromImage = false;
+  return colors;
 }
 
 cocos2d::ccColor4F toColor4F(cocos2d::ccColor3B color, float alpha = 1.0f) {
@@ -278,8 +758,8 @@ int resolveLevelPercent(GJGameLevel *level, int levelId,
   return std::clamp(percent, 0, 100);
 }
 
-bool parsePageInfoString(std::string const &info, int &outTotal,
-                         int &outOffset, int &outAmount) {
+bool parsePageInfoString(std::string const &info, int &outTotal, int &outOffset,
+                         int &outAmount) {
   std::size_t const firstColon = info.find(':');
   if (firstColon == std::string::npos)
     return false;
@@ -319,8 +799,7 @@ bool hasLevelData(GJGameLevel *level) {
   return level && !level->m_levelString.empty();
 }
 
-template <typename GLM>
-bool invokeDownloadLevel(GLM *glm, int levelId) {
+template <typename GLM> bool invokeDownloadLevel(GLM *glm, int levelId) {
   if constexpr (requires { glm->downloadLevel(levelId, false); }) {
     glm->downloadLevel(levelId, false);
     return true;
@@ -330,6 +809,145 @@ bool invokeDownloadLevel(GLM *glm, int levelId) {
   } else {
     return false;
   }
+}
+
+void addUniqueSongId(std::vector<int> &out, int id) {
+  if (id <= 0 || out.size() >= kMaxPendingSongs)
+    return;
+  if (std::find(out.begin(), out.end(), id) == out.end()) {
+    out.push_back(id);
+  }
+}
+
+void parseCommaSeparatedSongIds(std::string const &csv, std::vector<int> &out) {
+  std::size_t pos = 0;
+  while (pos < csv.size() && out.size() < kMaxPendingSongs) {
+    std::size_t const comma = csv.find(',', pos);
+    std::size_t const end = (comma == std::string::npos) ? csv.size() : comma;
+    std::string token = csv.substr(pos, end - pos);
+
+    auto notSpace = [](unsigned char ch) { return !std::isspace(ch); };
+    token.erase(token.begin(),
+                std::find_if(token.begin(), token.end(), notSpace));
+    token.erase(std::find_if(token.rbegin(), token.rend(), notSpace).base(),
+                token.end());
+
+    if (!token.empty()) {
+      char *endPtr = nullptr;
+      long const parsed = std::strtol(token.c_str(), &endPtr, 10);
+      if (endPtr != token.c_str() && *endPtr == '\0' && parsed > 0 &&
+          parsed <= 2147483647L) {
+        addUniqueSongId(out, static_cast<int>(parsed));
+      }
+    }
+
+    if (comma == std::string::npos)
+      break;
+    pos = comma + 1;
+  }
+}
+
+std::vector<int> collectLevelSongIds(GJGameLevel *level) {
+  std::vector<int> songIds;
+  if (!level)
+    return songIds;
+
+  // Primary custom song ID (official levels use m_audioTrack with m_songID ==
+  // 0).
+  int const primarySongId = static_cast<int>(level->m_songID);
+  if (primarySongId > 0) {
+    addUniqueSongId(songIds, primarySongId);
+  }
+
+  // Additional 2.2 song-trigger IDs stored in m_songIDs (comma-separated).
+  if constexpr (requires { level->m_songIDs; }) {
+    std::string const extraIds(level->m_songIDs);
+    if (!extraIds.empty()) {
+      parseCommaSeparatedSongIds(extraIds, songIds);
+    }
+  }
+
+  return songIds;
+}
+
+template <typename MDM> bool invokeIsSongDownloaded(MDM *mdm, int songId) {
+  if (!mdm || songId <= 0)
+    return true;
+  if constexpr (requires { mdm->isSongDownloaded(songId); }) {
+    return mdm->isSongDownloaded(songId);
+  } else {
+    return true;
+  }
+}
+
+template <typename MDM>
+SongInfoObject *invokeGetSongInfoObject(MDM *mdm, int songId) {
+  if (!mdm || songId <= 0)
+    return nullptr;
+  if constexpr (requires { mdm->getSongInfoObject(songId); }) {
+    return mdm->getSongInfoObject(songId);
+  } else {
+    return nullptr;
+  }
+}
+
+template <typename SongInfo> bool isSongInfoBanned(SongInfo *info) {
+  if (!info)
+    return false;
+  if constexpr (requires { info->m_isBanned; }) {
+    return info->m_isBanned;
+  } else {
+    return false;
+  }
+}
+
+template <typename MDM> bool invokeGetSongInfo(MDM *mdm, int songId) {
+  if (!mdm || songId <= 0)
+    return false;
+  if constexpr (requires { mdm->getSongInfo(songId, false); }) {
+    mdm->getSongInfo(songId, false);
+    return true;
+  } else if constexpr (requires { mdm->getSongInfo(songId); }) {
+    mdm->getSongInfo(songId);
+    return true;
+  } else {
+    return false;
+  }
+}
+
+template <typename MDM> bool invokeDownloadSong(MDM *mdm, int songId) {
+  if (!mdm || songId <= 0)
+    return false;
+  if constexpr (requires { mdm->downloadSong(songId); }) {
+    mdm->downloadSong(songId);
+    return true;
+  } else if constexpr (requires { mdm->downloadSong(songId, false); }) {
+    mdm->downloadSong(songId, false);
+    return true;
+  } else {
+    return false;
+  }
+}
+
+template <typename MDM>
+float invokeGetSongDownloadProgress(MDM *mdm, int songId) {
+  if (!mdm || songId <= 0)
+    return -1.0f;
+  if constexpr (requires { mdm->getDownloadProgress(songId); }) {
+    return static_cast<float>(mdm->getDownloadProgress(songId));
+  } else if constexpr (requires { mdm->getSongDownloadProgress(songId); }) {
+    return static_cast<float>(mdm->getSongDownloadProgress(songId));
+  } else {
+    return -1.0f;
+  }
+}
+
+int normalizeProgressPercent(float rawProgress) {
+  if (rawProgress <= 0.001f)
+    return 0;
+  float const scaled =
+      rawProgress > 1.5f ? rawProgress : (rawProgress * 100.0f);
+  return std::clamp(static_cast<int>(std::lround(scaled)), 0, 100);
 }
 
 } // namespace
@@ -423,6 +1041,8 @@ PSPXMBMenu *PSPXMBMenu::create(bool playBoot) {
 PSPXMBMenu::~PSPXMBMenu() {
   cancelOnlineRequest();
   cancelLevelDownload();
+  clearPendingSongDownloads();
+  eraseGestureState(this);
 }
 
 bool PSPXMBMenu::init() { return initWithBoot(false); }
@@ -454,6 +1074,9 @@ bool PSPXMBMenu::initWithBoot(bool playBoot) {
 
   m_activeCategory = 0;
   m_activeItem = m_itemIndexByCategory.empty() ? 0 : m_itemIndexByCategory[0];
+
+  restorePersistedState();
+
   m_displayCategory = static_cast<float>(m_activeCategory);
   m_themeColors = computeThemeColors();
 
@@ -482,14 +1105,253 @@ void PSPXMBMenu::onEnter() {
     this->setKeyboardEnabled(true);
     this->setKeypadEnabled(true);
   }
+  if (m_needsDeferredOnlineFetch &&
+      m_gameSubmenu == GameSubmenu::OnlineLevels && !m_onlineTabId.empty()) {
+    m_needsDeferredOnlineFetch = false;
+    fetchOnlineLevelsPage(m_onlinePage, false);
+  }
 }
 
 void PSPXMBMenu::onExit() {
+  if (!m_categories.empty()) {
+    savePersistedState();
+    flushModData(Mod::get());
+  }
   cancelOnlineRequest();
   cancelLevelDownload();
+  clearPendingSongDownloads();
+  destroyGameBootStatusLabel();
+  cancelGesture(this, true);
   this->setKeyboardEnabled(false);
   this->setKeypadEnabled(false);
   cocos2d::CCLayer::onExit();
+}
+
+void PSPXMBMenu::savePersistedState() {
+  auto *mod = Mod::get();
+  if (!mod || m_categories.empty())
+    return;
+
+  int const gameIndex = categoryIndexById("game");
+  int const catCount = static_cast<int>(m_categories.size());
+  int const activeCat = std::clamp(m_activeCategory, 0, catCount - 1);
+
+  mod->setSavedValue<bool>(kPersistHasState, true);
+  mod->setSavedValue<std::string>(kPersistActiveCategory,
+                                  m_categories[activeCat].id);
+
+  // Save per-category root item indices cleanly so submenu item indices never
+  // corrupt the Game category's root cursor.
+  for (int c = 0; c < catCount; ++c) {
+    int idx = (c < static_cast<int>(m_itemIndexByCategory.size()))
+                  ? m_itemIndexByCategory[c]
+                  : 0;
+    if (c == gameIndex) {
+      if (m_gameSubmenu == GameSubmenu::OfficialLevels) {
+        idx = gameItemIndexById("official-levels");
+      } else if (m_gameSubmenu == GameSubmenu::SearchOnline ||
+                 m_gameSubmenu == GameSubmenu::OnlineLevels) {
+        idx = gameItemIndexById("search-online");
+      } else {
+        idx = std::clamp(idx, 0,
+                         std::max(0, static_cast<int>(m_gameItems.size()) - 1));
+      }
+    } else {
+      int const itemCount = static_cast<int>(m_categories[c].items.size());
+      idx = std::clamp(idx, 0, std::max(0, itemCount - 1));
+    }
+    mod->setSavedValue<int>(persistItemKeyForCategory(m_categories[c].id), idx);
+  }
+
+  int officialLast = m_officialLevelLastIndex;
+  int searchLast = m_searchOnlineLastIndex;
+  if (activeCat == gameIndex && m_activeItem > 0) {
+    if (m_gameSubmenu == GameSubmenu::OfficialLevels) {
+      officialLast = m_activeItem;
+    } else if (m_gameSubmenu == GameSubmenu::SearchOnline) {
+      searchLast = m_activeItem;
+    }
+  }
+  officialLast = std::clamp(
+      officialLast, 1,
+      std::max(1, static_cast<int>(m_officialLevelItems.size()) - 1));
+  searchLast =
+      std::clamp(searchLast, 1,
+                 std::max(1, static_cast<int>(m_searchOnlineItems.size()) - 1));
+
+  mod->setSavedValue<int>(kPersistOfficialLastIndex, officialLast);
+  mod->setSavedValue<int>(kPersistSearchLastIndex, searchLast);
+
+  GameSubmenu const submenuToSave =
+      (activeCat == gameIndex) ? m_gameSubmenu : GameSubmenu::None;
+  mod->setSavedValue<int>(kPersistGameSubmenu, static_cast<int>(submenuToSave));
+
+  if (submenuToSave == GameSubmenu::OnlineLevels && !m_onlineTabId.empty()) {
+    // Preserve pending restore index if leaving before the deferred fetch
+    // completes.
+    int const onlineItemToSave =
+        ((m_onlineLoading || m_needsDeferredOnlineFetch) &&
+         m_pendingRestoreOnlineItemIndex >= 0)
+            ? m_pendingRestoreOnlineItemIndex
+            : m_activeItem;
+
+    mod->setSavedValue<std::string>(kPersistOnlineTabId, m_onlineTabId);
+    mod->setSavedValue<std::string>(kPersistOnlineTabLabel, m_onlineTabLabel);
+    mod->setSavedValue<std::string>(kPersistOnlineReturnId,
+                                    m_onlineTabReturnId);
+    mod->setSavedValue<int>(kPersistOnlineSearchType,
+                            static_cast<int>(m_onlineSearchType));
+    mod->setSavedValue<int>(kPersistOnlinePage, std::max(0, m_onlinePage));
+    mod->setSavedValue<int>(kPersistOnlineItemIndex,
+                            std::max(0, onlineItemToSave));
+    mod->setSavedValue<bool>(kPersistOnlineHasPageInfo, m_onlineHasPageInfo);
+    mod->setSavedValue<int>(kPersistOnlineTotalLevels, m_onlineTotalLevels);
+    mod->setSavedValue<int>(kPersistOnlinePageSize, m_onlinePageSize > 0
+                                                        ? m_onlinePageSize
+                                                        : kOnlinePageSize);
+  }
+}
+
+void PSPXMBMenu::restorePersistedState() {
+  auto *mod = Mod::get();
+  if (!mod || m_categories.empty())
+    return;
+
+  if (!mod->getSavedValue<bool>(kPersistHasState, false))
+    return;
+
+  int const gameIndex = categoryIndexById("game");
+  int const catCount = static_cast<int>(m_categories.size());
+
+  // Restore per-category cursors (defaulting Theme cursor to the active theme
+  // if no explicit cursor was saved).
+  for (int c = 0; c < catCount; ++c) {
+    int const itemCount = static_cast<int>(m_categories[c].items.size());
+    if (itemCount <= 0) {
+      m_itemIndexByCategory[c] = 0;
+      continue;
+    }
+    std::string const key = persistItemKeyForCategory(m_categories[c].id);
+    int const fallback = m_itemIndexByCategory[c];
+    int const savedIdx = mod->getSavedValue<int>(key, fallback);
+    m_itemIndexByCategory[c] = std::clamp(savedIdx, 0, itemCount - 1);
+  }
+
+  m_officialLevelLastIndex = std::clamp(
+      mod->getSavedValue<int>(kPersistOfficialLastIndex, 1), 1,
+      std::max(1, static_cast<int>(m_officialLevelItems.size()) - 1));
+  m_searchOnlineLastIndex =
+      std::clamp(mod->getSavedValue<int>(kPersistSearchLastIndex, 1), 1,
+                 std::max(1, static_cast<int>(m_searchOnlineItems.size()) - 1));
+
+  std::string const savedCatId =
+      mod->getSavedValue<std::string>(kPersistActiveCategory, "game");
+  int const restoredCat = categoryIndexById(savedCatId);
+  m_activeCategory =
+      (restoredCat >= 0 && restoredCat < catCount) ? restoredCat : 0;
+
+  m_pendingRestoreOnlineItemIndex = -1;
+  m_needsDeferredOnlineFetch = false;
+
+  int const rawSubmenu = mod->getSavedValue<int>(kPersistGameSubmenu, 0);
+  auto const savedSubmenu = static_cast<GameSubmenu>(
+      std::clamp(rawSubmenu, static_cast<int>(GameSubmenu::None),
+                 static_cast<int>(GameSubmenu::OnlineLevels)));
+
+  if (gameIndex >= 0 && m_activeCategory == gameIndex &&
+      savedSubmenu != GameSubmenu::None) {
+    if (savedSubmenu == GameSubmenu::OfficialLevels &&
+        m_officialLevelItems.size() > 1) {
+      m_gameSubmenu = GameSubmenu::OfficialLevels;
+      m_categories[gameIndex].items = m_officialLevelItems;
+      m_categories[gameIndex].label = "Official Levels";
+      int const idx =
+          std::clamp(m_officialLevelLastIndex, 0,
+                     static_cast<int>(m_officialLevelItems.size()) - 1);
+      m_itemIndexByCategory[gameIndex] = idx;
+      m_activeItem = idx;
+      return;
+    }
+
+    if (savedSubmenu == GameSubmenu::SearchOnline &&
+        m_searchOnlineItems.size() > 1) {
+      m_gameSubmenu = GameSubmenu::SearchOnline;
+      m_categories[gameIndex].items = m_searchOnlineItems;
+      m_categories[gameIndex].label = "Search Online";
+      int const idx =
+          std::clamp(m_searchOnlineLastIndex, 0,
+                     static_cast<int>(m_searchOnlineItems.size()) - 1);
+      m_itemIndexByCategory[gameIndex] = idx;
+      m_activeItem = idx;
+      return;
+    }
+
+    if (savedSubmenu == GameSubmenu::OnlineLevels) {
+      std::string tabId =
+          mod->getSavedValue<std::string>(kPersistOnlineTabId, "");
+      std::string resolvedLabel;
+      SearchType resolvedType = SearchType::Downloaded;
+      if (resolveOnlineTab(tabId, resolvedLabel, resolvedType)) {
+        m_gameSubmenu = GameSubmenu::OnlineLevels;
+        m_onlineTabId = std::move(tabId);
+        std::string savedLabel =
+            mod->getSavedValue<std::string>(kPersistOnlineTabLabel, "");
+        m_onlineTabLabel = savedLabel.empty() ? std::move(resolvedLabel)
+                                              : std::move(savedLabel);
+        std::string savedReturnId =
+            mod->getSavedValue<std::string>(kPersistOnlineReturnId, "");
+        m_onlineTabReturnId = savedReturnId.empty()
+                                  ? ("search-" + m_onlineTabId)
+                                  : std::move(savedReturnId);
+        m_onlineSearchType = resolvedType;
+        m_onlinePage =
+            std::max(0, mod->getSavedValue<int>(kPersistOnlinePage, 0));
+        m_onlineHasPageInfo =
+            mod->getSavedValue<bool>(kPersistOnlineHasPageInfo, false);
+        m_onlineTotalLevels =
+            mod->getSavedValue<int>(kPersistOnlineTotalLevels, -1);
+        m_onlinePageSize =
+            mod->getSavedValue<int>(kPersistOnlinePageSize, kOnlinePageSize);
+        if (m_onlinePageSize <= 0)
+          m_onlinePageSize = kOnlinePageSize;
+        m_onlineHasMore = false;
+        m_onlineError.clear();
+        m_onlineLevels.clear();
+        m_pendingRestoreOnlineItemIndex =
+            std::max(0, mod->getSavedValue<int>(kPersistOnlineItemIndex, 0));
+
+        // Build placeholder loading items for initial render, then fetch in
+        // onEnter().
+        m_onlineLoading = true;
+        m_categories[gameIndex].items = buildOnlineLevelItems();
+        m_categories[gameIndex].label = formatOnlineCategoryLabel();
+        m_onlineLoading = false;
+        m_itemIndexByCategory[gameIndex] = 0;
+        m_activeItem = 0;
+        m_needsDeferredOnlineFetch = true;
+        return;
+      }
+
+      // Fallback cleanly to Search Online if saved tab ID is invalid.
+      if (m_searchOnlineItems.size() > 1) {
+        m_gameSubmenu = GameSubmenu::SearchOnline;
+        m_categories[gameIndex].items = m_searchOnlineItems;
+        m_categories[gameIndex].label = "Search Online";
+        int const idx =
+            std::clamp(m_searchOnlineLastIndex, 0,
+                       static_cast<int>(m_searchOnlineItems.size()) - 1);
+        m_itemIndexByCategory[gameIndex] = idx;
+        m_activeItem = idx;
+        return;
+      }
+    }
+  }
+
+  m_gameSubmenu = GameSubmenu::None;
+  int const itemCount =
+      static_cast<int>(m_categories[m_activeCategory].items.size());
+  m_activeItem = std::clamp(m_itemIndexByCategory[m_activeCategory], 0,
+                            std::max(0, itemCount - 1));
 }
 
 void PSPXMBMenu::buildDefinitions() {
@@ -1176,6 +2038,21 @@ void PSPXMBMenu::buildBackground() {
     this->addChild(m_backdropSprite, -15);
   }
 
+  m_previewGradient = cocos2d::CCLayerGradient::create(
+      cocos2d::ccColor4B{m_levelPreviewColors.top.r, m_levelPreviewColors.top.g,
+                         m_levelPreviewColors.top.b, 255},
+      cocos2d::ccColor4B{m_levelPreviewColors.bottom.r,
+                         m_levelPreviewColors.bottom.g,
+                         m_levelPreviewColors.bottom.b, 255},
+      cocos2d::CCPoint(0.0f, -1.0f));
+  if (m_previewGradient) {
+    m_previewGradient->setContentSize(m_winSize);
+    m_previewGradient->setPosition(cocos2d::CCPoint(0.0f, 0.0f));
+    m_previewGradient->setOpacity(static_cast<GLubyte>(std::lround(
+        255.0f * std::clamp(m_previewOpacity, 0.0f, 1.0f))));
+    this->addChild(m_previewGradient, -14);
+  }
+
   m_wave = XMBWaveNode::create();
   if (m_wave) {
     m_wave->setWaveColors(m_themeColors.waveA, m_themeColors.waveB);
@@ -1274,8 +2151,7 @@ void PSPXMBMenu::layoutItemContent(ItemVisual &visual, ItemDef const &item) {
                               maxWidth);
     visual.statusLabel.setAnchorPoint(cocos2d::CCPoint(0.0f, 0.5f));
     visual.statusLabel.setColor(cocos2d::ccColor3B{205, 224, 248});
-    visual.statusLabel.setPosition(
-        cocos2d::CCPoint(offsetX, -6.2f * m_scale));
+    visual.statusLabel.setPosition(cocos2d::CCPoint(offsetX, -6.2f * m_scale));
   }
 }
 
@@ -1312,9 +2188,9 @@ void PSPXMBMenu::buildItemVisuals() {
           (m_loader->layout().hairlineRightX - submenuTextXNative()) - 10.0f);
       bool const hasStatus = !item.statusLine.empty();
       visual.hasStatus = hasStatus;
-      float const titleHeight = hasStatus
-                                    ? (m_loader->layout().itemLabelHeight * 0.88f)
-                                    : m_loader->layout().itemLabelHeight;
+      float const titleHeight =
+          hasStatus ? (m_loader->layout().itemLabelHeight * 0.88f)
+                    : m_loader->layout().itemLabelHeight;
       visual.label = createShadowedLabel(container, 1, displayLabelFor(item),
                                          titleHeight, maxWidth);
       if (hasStatus) {
@@ -1401,6 +2277,7 @@ void PSPXMBMenu::updateItemTargets(bool snap) {
 }
 
 void PSPXMBMenu::updateActiveItemStyle() {
+  refreshLevelPreviewTarget();
   if (!m_loader || m_activeCategory < 0 ||
       m_activeCategory >= static_cast<int>(m_categories.size()))
     return;
@@ -1425,6 +2302,127 @@ void PSPXMBMenu::updateActiveItemStyle() {
       static_cast<GLubyte>(std::lround(235.0f * m_uiReveal)));
   m_subtitleLabel.setPosition(
       pspToScreen(submenuTextXNative(), layout.subtitleY));
+}
+
+LevelPreviewPalette PSPXMBMenu::resolveLevelPreviewPalette(
+    GJGameLevel *level, int levelId, bool official) {
+  auto &cache = official ? m_officialPreviewCache : m_onlinePreviewCache;
+  if (levelId > 0) {
+    auto it = cache.find(levelId);
+    if (it != cache.end() && it->second.fromLevelData)
+      return it->second;
+  }
+
+  GJGameLevel *source = level;
+  if (official) {
+    if (auto *glm = GameLevelManager::sharedState()) {
+      if (auto *mainLevel = glm->getMainLevel(levelId, false))
+        source = mainLevel;
+    }
+  } else if (source && !hasLevelData(source) && levelId > 0) {
+    if (auto *glm = GameLevelManager::sharedState()) {
+      if (auto *saved = glm->getSavedLevel(levelId); hasLevelData(saved))
+        source = saved;
+    }
+  }
+
+  LevelPreviewPalette palette;
+  cocos2d::ccColor3B const fallback =
+      previewFallbackColor(source ? source : level, levelId);
+  palette.background = fallback;
+  palette.ground = mixRgb(fallback, cocos2d::ccColor3B{4, 8, 18}, 0.55f);
+
+  if (source && hasLevelData(source)) {
+    bool hasBackground = false;
+    bool hasGround = false;
+    cocos2d::ccColor3B background{};
+    cocos2d::ccColor3B ground{};
+    parseLevelPreviewColors(source->m_levelString, background, hasBackground,
+                            ground, hasGround);
+    if (hasBackground)
+      palette.background = background;
+    if (hasGround)
+      palette.ground = ground;
+    palette.fromLevelData = hasBackground || hasGround;
+    if (palette.fromLevelData && levelId > 0)
+      cache[levelId] = palette;
+  }
+
+  return palette;
+}
+
+void PSPXMBMenu::refreshLevelPreviewTarget() {
+  LevelPreviewPalette palette;
+  bool hasPreview = false;
+
+  if (m_loader && m_activeCategory >= 0 &&
+      m_activeCategory < static_cast<int>(m_categories.size())) {
+    auto const &items = m_categories[m_activeCategory].items;
+    if (m_activeItem >= 0 && m_activeItem < static_cast<int>(items.size())) {
+      auto const &item = items[m_activeItem];
+      if (item.action == Action::LaunchOfficialLevel) {
+        int const levelId =
+            item.argument.empty() ? 0 : std::atoi(item.argument.c_str());
+        if (levelId > 0) {
+          palette = resolveLevelPreviewPalette(nullptr, levelId, true);
+          hasPreview = true;
+        }
+      } else if (item.action == Action::OpenOnlineLevel) {
+        int const index =
+            item.argument.empty() ? -1 : std::atoi(item.argument.c_str());
+        if (index >= 0 && index < static_cast<int>(m_onlineLevels.size())) {
+          GJGameLevel *level = m_onlineLevels[index].data();
+          if (level) {
+            int const levelId = static_cast<int>(level->m_levelID);
+            palette = resolveLevelPreviewPalette(level, levelId, false);
+            hasPreview = true;
+          }
+        }
+      }
+    }
+  }
+
+  m_previewActive = hasPreview;
+  if (!hasPreview)
+    return;
+
+  m_levelPreviewColors = previewThemeFromPalette(palette);
+  applyLevelPreviewVisuals();
+}
+
+void PSPXMBMenu::applyLevelPreviewVisuals() {
+  if (!m_previewGradient)
+    return;
+  m_previewGradient->setStartColor(m_levelPreviewColors.top);
+  m_previewGradient->setEndColor(m_levelPreviewColors.bottom);
+  m_previewGradient->setStartOpacity(255);
+  m_previewGradient->setEndOpacity(255);
+  m_previewGradient->setOpacity(static_cast<GLubyte>(
+      std::lround(255.0f * std::clamp(m_previewOpacity, 0.0f, 1.0f))));
+}
+
+void PSPXMBMenu::updateLevelPreview(float dt) {
+  float const target = m_previewActive ? 1.0f : 0.0f;
+  if (dt > 0.0f) {
+    float const blend = 1.0f - std::exp(-dt * 9.0f);
+    m_previewOpacity += (target - m_previewOpacity) * blend;
+    if (std::abs(target - m_previewOpacity) < 0.002f)
+      m_previewOpacity = target;
+  }
+  m_previewOpacity = std::clamp(m_previewOpacity, 0.0f, 1.0f);
+
+  if (m_previewGradient) {
+    m_previewGradient->setOpacity(static_cast<GLubyte>(
+        std::lround(255.0f * m_previewOpacity)));
+  }
+
+  if (m_wave) {
+    m_wave->setWaveColors(
+        mixRgb(m_themeColors.waveA, m_levelPreviewColors.waveA,
+               m_previewOpacity),
+        mixRgb(m_themeColors.waveB, m_levelPreviewColors.waveB,
+               m_previewOpacity));
+  }
 }
 
 void PSPXMBMenu::updateCategoryVisuals(float dt) {
@@ -1712,9 +2710,9 @@ void PSPXMBMenu::buildHud() {
       pspToScreen(layout.hairlineLeftX, layout.legendY));
 
 #ifdef GEODE_IS_MOBILE
-  std::string const legend = "TAP Select   ESC Back";
+  std::string const legend = "SWIPE Move   TAP Select   ESC Back";
 #else
-  std::string const legend = "ARROWS/WASD Move   ENTER Select   ESC Back";
+  std::string const legend = "ARROWS/WASD/DRAG Move   ENTER Select   ESC Back";
 #endif
   m_legendLabel =
       createShadowedLabel(m_uiRoot, 4, legend, layout.legendHeight, 300.0f);
@@ -1863,13 +2861,16 @@ void PSPXMBMenu::applyThemeSelection(std::string const &themeId) {
 
   applyThemeToVisuals();
   updateThemeMarkers();
+  savePersistedState();
 }
 
 void PSPXMBMenu::clearVisualPointers() {
   m_bootNode = nullptr;
   m_gameBootNode = nullptr;
+  m_gameBootStatusLabel = ShadowedLabel{};
   m_gradient = nullptr;
   m_backdropSprite = nullptr;
+  m_previewGradient = nullptr;
   m_wave = nullptr;
   m_nativeLayer = nullptr;
   m_uiRoot = nullptr;
@@ -1896,6 +2897,7 @@ void PSPXMBMenu::clearVisualPointers() {
 }
 
 void PSPXMBMenu::rebuildAll() {
+  cancelGesture(this, true);
   this->removeAllChildrenWithCleanup(true);
   clearVisualPointers();
 
@@ -1978,9 +2980,9 @@ void PSPXMBMenu::openGameSubmenu(GameSubmenu submenu) {
   if (m_gameSubmenu == submenu)
     return;
 
-  std::vector<ItemDef> const &items =
-      (submenu == GameSubmenu::OfficialLevels) ? m_officialLevelItems
-                                               : m_searchOnlineItems;
+  std::vector<ItemDef> const &items = (submenu == GameSubmenu::OfficialLevels)
+                                          ? m_officialLevelItems
+                                          : m_searchOnlineItems;
   if (items.size() <= 1)
     return;
 
@@ -1993,6 +2995,9 @@ void PSPXMBMenu::openGameSubmenu(GameSubmenu submenu) {
   if (m_gameSubmenu != GameSubmenu::None) {
     closeGameSubmenu(false);
   }
+
+  m_pendingRestoreOnlineItemIndex = -1;
+  m_needsDeferredOnlineFetch = false;
 
   m_gameSubmenu = submenu;
   m_categories[gameIndex].items = items;
@@ -2011,7 +3016,9 @@ void PSPXMBMenu::openGameSubmenu(GameSubmenu submenu) {
   m_itemIndexByCategory[gameIndex] = index;
   m_activeItem = index;
   m_hasTouched = false;
+  cancelGesture(this, true);
   rebuildItemVisuals();
+  savePersistedState();
 }
 
 void PSPXMBMenu::closeGameSubmenu(bool refreshVisuals) {
@@ -2019,6 +3026,9 @@ void PSPXMBMenu::closeGameSubmenu(bool refreshVisuals) {
     return;
 
   cancelOnlineRequest();
+  m_pendingRestoreOnlineItemIndex = -1;
+  m_needsDeferredOnlineFetch = false;
+
   int const gameIndex = categoryIndexById("game");
   GameSubmenu const closing = m_gameSubmenu;
   m_gameSubmenu = GameSubmenu::None;
@@ -2050,7 +3060,9 @@ void PSPXMBMenu::closeGameSubmenu(bool refreshVisuals) {
   if (refreshVisuals && m_activeCategory == gameIndex) {
     m_activeItem = returnIndex;
     m_hasTouched = false;
+    cancelGesture(this, true);
     rebuildItemVisuals();
+    savePersistedState();
   }
 }
 
@@ -2068,22 +3080,10 @@ void PSPXMBMenu::openSearchOption(std::string_view optionId) {
     return;
   }
 
-  if (optionId == "downloads") {
-    openOnlineLevelsTab("downloads", "Downloads", SearchType::Downloaded);
-  } else if (optionId == "likes") {
-    openOnlineLevelsTab("likes", "Likes", SearchType::MostLiked);
-  } else if (optionId == "trending") {
-    openOnlineLevelsTab("trending", "Trending", SearchType::Trending);
-  } else if (optionId == "recent") {
-    openOnlineLevelsTab("recent", "Recent", SearchType::Recent);
-  } else if (optionId == "magic") {
-    openOnlineLevelsTab("magic", "Magic", SearchType::Magic);
-  } else if (optionId == "awarded") {
-    openOnlineLevelsTab("awarded", "Awarded", SearchType::Awarded);
-  } else if (optionId == "followed") {
-    openOnlineLevelsTab("followed", "Followed", SearchType::Followed);
-  } else if (optionId == "friends") {
-    openOnlineLevelsTab("friends", "Friends", SearchType::Friends);
+  std::string tabLabel;
+  SearchType searchType = SearchType::Downloaded;
+  if (resolveOnlineTab(optionId, tabLabel, searchType)) {
+    openOnlineLevelsTab(optionId, tabLabel, searchType);
   } else {
     changeToScene(LevelSearchLayer::scene(0));
   }
@@ -2147,6 +3147,9 @@ void PSPXMBMenu::openOnlineLevelsTab(std::string_view tabId,
     m_searchOnlineLastIndex = m_activeItem;
   }
 
+  m_pendingRestoreOnlineItemIndex = -1;
+  m_needsDeferredOnlineFetch = false;
+
   m_gameSubmenu = GameSubmenu::OnlineLevels;
   m_onlineTabId = std::string(tabId);
   m_onlineTabLabel = std::string(tabLabel);
@@ -2161,6 +3164,7 @@ void PSPXMBMenu::openOnlineLevelsTab(std::string_view tabId,
   m_onlineLevels.clear();
   m_lastLoadedSearchKey.clear();
 
+  savePersistedState();
   fetchOnlineLevelsPage(0, false);
 }
 
@@ -2169,6 +3173,9 @@ void PSPXMBMenu::closeOnlineLevelsSubmenu(bool refreshVisuals) {
     return;
 
   cancelOnlineRequest();
+  m_pendingRestoreOnlineItemIndex = -1;
+  m_needsDeferredOnlineFetch = false;
+
   int const gameIndex = categoryIndexById("game");
   if (gameIndex < 0) {
     m_gameSubmenu = GameSubmenu::None;
@@ -2176,9 +3183,9 @@ void PSPXMBMenu::closeOnlineLevelsSubmenu(bool refreshVisuals) {
   }
 
   std::string const returnId = m_onlineTabReturnId;
-  int const returnIndex =
-      returnId.empty() ? m_searchOnlineLastIndex
-                       : searchOnlineItemIndexById(returnId);
+  int const returnIndex = returnId.empty()
+                              ? m_searchOnlineLastIndex
+                              : searchOnlineItemIndexById(returnId);
 
   m_gameSubmenu = GameSubmenu::SearchOnline;
   m_onlineTabId.clear();
@@ -2196,7 +3203,9 @@ void PSPXMBMenu::closeOnlineLevelsSubmenu(bool refreshVisuals) {
   if (refreshVisuals && m_activeCategory == gameIndex) {
     m_activeItem = returnIndex;
     m_hasTouched = false;
+    cancelGesture(this, true);
     rebuildItemVisuals();
+    savePersistedState();
   }
 }
 
@@ -2216,6 +3225,8 @@ void PSPXMBMenu::fetchOnlineLevelsPage(int page, bool forceRefresh) {
   m_onlinePageSize = kOnlinePageSize;
   m_onlineHasMore = false;
 
+  savePersistedState();
+
   std::string const cacheKey = onlineCacheKey(page);
   if (!forceRefresh) {
     auto it = m_onlinePageCache.find(cacheKey);
@@ -2228,7 +3239,11 @@ void PSPXMBMenu::fetchOnlineLevelsPage(int page, bool forceRefresh) {
             it->second.pageSize > 0 ? it->second.pageSize : kOnlinePageSize;
         m_onlineHasPageInfo = it->second.hasPageInfo;
         m_onlineHasMore = it->second.hasMore;
-        rebuildOnlineLevelItems(false);
+
+        int const restoreIdx = m_pendingRestoreOnlineItemIndex;
+        m_pendingRestoreOnlineItemIndex = -1;
+        rebuildOnlineLevelItems(false, restoreIdx);
+        savePersistedState();
         return;
       }
       m_onlinePageCache.erase(it);
@@ -2238,8 +3253,9 @@ void PSPXMBMenu::fetchOnlineLevelsPage(int page, bool forceRefresh) {
   auto *glm = GameLevelManager::sharedState();
   auto *searchObj = GJSearchObject::create(m_onlineSearchType);
   if (!glm || !searchObj) {
+    m_pendingRestoreOnlineItemIndex = -1;
     m_onlineError = "Online search service is unavailable.";
-    rebuildOnlineLevelItems(false);
+    rebuildOnlineLevelItems(false, -1);
     return;
   }
 
@@ -2249,7 +3265,7 @@ void PSPXMBMenu::fetchOnlineLevelsPage(int page, bool forceRefresh) {
   m_onlineLoading = true;
   m_onlineLoadElapsed = 0.0f;
 
-  rebuildOnlineLevelItems(false);
+  rebuildOnlineLevelItems(false, -1);
 
   glm->m_levelManagerDelegate = static_cast<LevelManagerDelegate *>(this);
   glm->getOnlineLevels(searchObj);
@@ -2271,8 +3287,8 @@ std::vector<PSPXMBMenu::ItemDef> PSPXMBMenu::buildOnlineLevelItems() const {
         "Loading Page " + std::to_string(m_onlinePage + 1) + "...";
     std::string const status =
         "Fetching " + m_onlineTabLabel + " levels from server...";
-    items.push_back({"online-loading", label, status, "",
-                     Action::RetryOnlinePage, status});
+    items.push_back(
+        {"online-loading", label, status, "", Action::RetryOnlinePage, status});
   } else if (!m_onlineError.empty()) {
     items.push_back({"online-retry", "Retry Loading", m_onlineError, "",
                      Action::RetryOnlinePage, "Press Enter to retry"});
@@ -2283,8 +3299,8 @@ std::vector<PSPXMBMenu::ItemDef> PSPXMBMenu::buildOnlineLevelItems() const {
                      Action::RetryOnlinePage, "Press Enter to reload"});
   } else {
     auto *glm = GameLevelManager::sharedState();
-    int const count = std::min(static_cast<int>(m_onlineLevels.size()),
-                               kOnlinePageSize);
+    int const count =
+        std::min(static_cast<int>(m_onlineLevels.size()), kOnlinePageSize);
     for (int i = 0; i < count; ++i) {
       GJGameLevel *level = m_onlineLevels[i].data();
       if (!level)
@@ -2306,19 +3322,18 @@ std::vector<PSPXMBMenu::ItemDef> PSPXMBMenu::buildOnlineLevelItems() const {
           "DL " + formatCompactCount(downloads) + " | Likes " +
           formatCompactCount(likes) + " | " + lengthStr + " | " +
           std::to_string(percent) + "%";
-      std::string const fullStatus =
-          "DL " + formatExactCount(downloads) + " | Likes " +
-          formatExactCount(likes) + " | " + lengthStr + " | " +
-          std::to_string(percent) + "%";
+      std::string const fullStatus = "DL " + formatExactCount(downloads) +
+                                     " | Likes " + formatExactCount(likes) +
+                                     " | " + lengthStr + " | " +
+                                     std::to_string(percent) + "%";
 
-      items.push_back({"online-level-" + std::to_string(levelId > 0 ? levelId : rank),
-                       std::to_string(rank) + ". " + name, fullStatus,
-                       std::to_string(i), Action::OpenOnlineLevel,
-                       compactStatus});
+      items.push_back(
+          {"online-level-" + std::to_string(levelId > 0 ? levelId : rank),
+           std::to_string(rank) + ". " + name, fullStatus, std::to_string(i),
+           Action::OpenOnlineLevel, compactStatus});
     }
   }
 
-  // Pagination controls followed by Back at the bottom.
   bool const hasNext = canGoNextPage();
   std::string nextSubtitle;
   std::string nextStatus;
@@ -2347,20 +3362,25 @@ std::vector<PSPXMBMenu::ItemDef> PSPXMBMenu::buildOnlineLevelItems() const {
                    Action::OnlinePrevPage, prevStatus});
 
   items.push_back({"back-to-search-online", "Back", "Return to Search Online",
-                   "", Action::BackToSearchOnline,
-                   "Return to Search Online"});
+                   "", Action::BackToSearchOnline, "Return to Search Online"});
 
   return items;
 }
 
-void PSPXMBMenu::rebuildOnlineLevelItems(bool preserveSelection) {
+void PSPXMBMenu::rebuildOnlineLevelItems(bool preserveSelection,
+                                         int overrideSelection) {
   int const gameIndex = categoryIndexById("game");
   if (gameIndex < 0 || m_gameSubmenu != GameSubmenu::OnlineLevels)
     return;
 
   std::vector<ItemDef> items = buildOnlineLevelItems();
   int const itemCount = static_cast<int>(items.size());
-  int nextIndex = preserveSelection ? m_activeItem : 0;
+  int nextIndex = 0;
+  if (overrideSelection >= 0) {
+    nextIndex = overrideSelection;
+  } else if (preserveSelection) {
+    nextIndex = m_activeItem;
+  }
   nextIndex = std::clamp(nextIndex, 0, std::max(0, itemCount - 1));
 
   m_categories[gameIndex].items = std::move(items);
@@ -2443,7 +3463,10 @@ void PSPXMBMenu::handleOnlineLevelsLoaded(cocos2d::CCArray *levels,
   entry.fetchedAt = std::chrono::steady_clock::now();
   m_onlinePageCache[onlineCacheKey(m_onlinePage)] = std::move(entry);
 
-  rebuildOnlineLevelItems(false);
+  int const restoreIdx = m_pendingRestoreOnlineItemIndex;
+  m_pendingRestoreOnlineItemIndex = -1;
+  rebuildOnlineLevelItems(false, restoreIdx);
+  savePersistedState();
 }
 
 void PSPXMBMenu::handleOnlineLevelsFailed(char const *key) {
@@ -2456,6 +3479,7 @@ void PSPXMBMenu::handleOnlineLevelsFailed(char const *key) {
   m_onlineLoading = false;
   m_onlineLoadElapsed = 0.0f;
   m_pendingSearchKey.clear();
+  m_pendingRestoreOnlineItemIndex = -1;
   m_onlineLevels.clear();
   m_onlineError = "Failed to load levels. Press Enter to retry.";
 
@@ -2466,7 +3490,7 @@ void PSPXMBMenu::handleOnlineLevelsFailed(char const *key) {
     }
   }
 
-  rebuildOnlineLevelItems(false);
+  rebuildOnlineLevelItems(false, -1);
 }
 
 void PSPXMBMenu::handleOnlinePageInfo(std::string const &info,
@@ -2502,9 +3526,323 @@ void PSPXMBMenu::handleOnlinePageInfo(std::string const &info,
   }
 
   if (!m_onlineLoading) {
-    rebuildOnlineLevelItems(true);
+    rebuildOnlineLevelItems(true, -1);
+    savePersistedState();
   }
 }
+
+// --- Auto-download songs ----------------------------------------------------
+
+void PSPXMBMenu::clearPendingSongDownloads() {
+  m_pendingSongs.clear();
+  m_pendingSongDownload = false;
+  m_songPollAccumulator = 0.0f;
+  m_initialPendingSongCount = 0;
+}
+
+void PSPXMBMenu::queueMissingSongsForLevel(GJGameLevel *level) {
+  clearPendingSongDownloads();
+  if (!level)
+    return;
+
+  auto *mdm = MusicDownloadManager::sharedState();
+  if (!mdm)
+    return;
+
+  std::vector<int> const songIds = collectLevelSongIds(level);
+  for (int songId : songIds) {
+    if (invokeIsSongDownloaded(mdm, songId))
+      continue;
+
+    PendingSongDownload entry;
+    entry.songId = songId;
+    m_pendingSongs.push_back(entry);
+  }
+
+  if (m_pendingSongs.empty())
+    return;
+
+  m_pendingSongDownload = true;
+  m_initialPendingSongCount = static_cast<int>(m_pendingSongs.size());
+  m_songPollAccumulator = 0.0f;
+
+  // Kick off up to kMaxConcurrentSongs immediately so downloads overlap with
+  // the 2.15s PSP GameBoot splash.
+  std::size_t const startCount =
+      std::min(kMaxConcurrentSongs, m_pendingSongs.size());
+  for (std::size_t i = 0; i < startCount; ++i) {
+    auto &entry = m_pendingSongs[i];
+    if (auto *info = invokeGetSongInfoObject(mdm, entry.songId)) {
+      if (isSongInfoBanned(info)) {
+        entry.totalElapsed = kSongMaxElapsedSeconds;
+        continue;
+      }
+      if (invokeDownloadSong(mdm, entry.songId)) {
+        entry.downloadStarted = true;
+      } else {
+        entry.totalElapsed = kSongMaxElapsedSeconds;
+      }
+    } else if (invokeGetSongInfo(mdm, entry.songId)) {
+      entry.infoRequested = true;
+    } else if (invokeDownloadSong(mdm, entry.songId)) {
+      entry.downloadStarted = true;
+    } else {
+      entry.totalElapsed = kSongMaxElapsedSeconds;
+    }
+  }
+
+  // Drop any entries that failed immediately or are already banned.
+  m_pendingSongs.erase(
+      std::remove_if(m_pendingSongs.begin(), m_pendingSongs.end(),
+                     [&](PendingSongDownload const &e) {
+                       return e.totalElapsed >= kSongMaxElapsedSeconds ||
+                              invokeIsSongDownloaded(mdm, e.songId);
+                     }),
+      m_pendingSongs.end());
+
+  if (m_pendingSongs.empty()) {
+    m_pendingSongDownload = false;
+    m_initialPendingSongCount = 0;
+    return;
+  }
+
+  updateGameBootStatusLabel();
+}
+
+void PSPXMBMenu::updatePendingSongDownloads(float dt) {
+  if (!m_gameBootActive || !m_pendingSongDownload)
+    return;
+
+  float const clampedDt = std::min(std::max(dt, 0.0f), 0.1f);
+  for (auto &entry : m_pendingSongs) {
+    entry.totalElapsed += clampedDt;
+    entry.stallElapsed += clampedDt;
+  }
+
+  m_songPollAccumulator += clampedDt;
+  if (m_songPollAccumulator < kSongPollIntervalSeconds) {
+    updateGameBootStatusLabel();
+    return;
+  }
+  m_songPollAccumulator = 0.0f;
+
+  auto *mdm = MusicDownloadManager::sharedState();
+  if (!mdm) {
+    clearPendingSongDownloads();
+    destroyGameBootStatusLabel();
+    if (m_gameBootTimerDone && !m_pendingLevelDownload) {
+      launchPendingPlayLayer();
+    }
+    return;
+  }
+
+  // Remove completed or timed-out songs.
+  std::size_t activeCount = 0;
+  for (auto it = m_pendingSongs.begin(); it != m_pendingSongs.end();) {
+    PendingSongDownload &entry = *it;
+
+    if (invokeIsSongDownloaded(mdm, entry.songId)) {
+      it = m_pendingSongs.erase(it);
+      continue;
+    }
+
+    bool shouldStartNow = (activeCount < kMaxConcurrentSongs);
+    if (!entry.downloadStarted && shouldStartNow) {
+      if (auto *info = invokeGetSongInfoObject(mdm, entry.songId)) {
+        if (isSongInfoBanned(info)) {
+          geode::log::warn("PSP XMB: song {} is banned/unavailable; skipping",
+                           entry.songId);
+          it = m_pendingSongs.erase(it);
+          continue;
+        }
+        if (invokeDownloadSong(mdm, entry.songId)) {
+          entry.downloadStarted = true;
+          entry.stallElapsed = 0.0f;
+        } else {
+          geode::log::warn("PSP XMB: could not start download for song {}",
+                           entry.songId);
+          it = m_pendingSongs.erase(it);
+          continue;
+        }
+      } else if (!entry.infoRequested) {
+        if (invokeGetSongInfo(mdm, entry.songId)) {
+          entry.infoRequested = true;
+          entry.stallElapsed = 0.0f;
+        } else if (invokeDownloadSong(mdm, entry.songId)) {
+          entry.downloadStarted = true;
+          entry.stallElapsed = 0.0f;
+        } else {
+          it = m_pendingSongs.erase(it);
+          continue;
+        }
+      } else if (entry.stallElapsed >= kSongInfoFallbackSeconds) {
+        // Fallback for Music Library tracks or songs whose info object isn't
+        // surfaced before calling downloadSong.
+        if (invokeDownloadSong(mdm, entry.songId)) {
+          entry.downloadStarted = true;
+          entry.stallElapsed = 0.0f;
+        } else {
+          it = m_pendingSongs.erase(it);
+          continue;
+        }
+      }
+    }
+
+    if (entry.downloadStarted || entry.infoRequested) {
+      ++activeCount;
+    }
+
+    if (entry.downloadStarted) {
+      float const progress = invokeGetSongDownloadProgress(mdm, entry.songId);
+      if (progress >= 0.0f) {
+        if (progress > entry.lastProgress + 0.001f) {
+          entry.lastProgress = progress;
+          entry.stallElapsed = 0.0f;
+        } else if (entry.stallElapsed >= kSongStallTimeoutSeconds) {
+          geode::log::warn(
+              "PSP XMB: song {} stalled; launching without waiting",
+              entry.songId);
+          it = m_pendingSongs.erase(it);
+          continue;
+        }
+      } else if (entry.totalElapsed >= kSongNoProgressMaxSeconds) {
+        geode::log::warn(
+            "PSP XMB: song {} exceeded wait limit; launching without waiting",
+            entry.songId);
+        it = m_pendingSongs.erase(it);
+        continue;
+      }
+    }
+
+    if (entry.totalElapsed >= kSongMaxElapsedSeconds) {
+      geode::log::warn("PSP XMB: song {} timed out; launching without waiting",
+                       entry.songId);
+      it = m_pendingSongs.erase(it);
+      continue;
+    }
+
+    ++it;
+  }
+
+  if (m_pendingSongs.empty()) {
+    m_pendingSongDownload = false;
+    m_initialPendingSongCount = 0;
+    destroyGameBootStatusLabel();
+    if (m_gameBootTimerDone && !m_pendingLevelDownload) {
+      launchPendingPlayLayer();
+    }
+    return;
+  }
+
+  updateGameBootStatusLabel();
+}
+
+void PSPXMBMenu::skipPendingSongWait() {
+  if (!m_gameBootActive || !m_pendingSongDownload)
+    return;
+
+  geode::log::info("PSP XMB: skipped waiting for {} pending song download(s)",
+                   m_pendingSongs.size());
+  clearPendingSongDownloads();
+  destroyGameBootStatusLabel();
+
+  if (m_gameBootTimerDone && !m_pendingLevelDownload) {
+    launchPendingPlayLayer();
+  }
+}
+
+void PSPXMBMenu::updateGameBootStatusLabel() {
+  if (!m_gameBootActive ||
+      (!m_pendingLevelDownload && !m_pendingSongDownload)) {
+    destroyGameBootStatusLabel();
+    return;
+  }
+
+  std::string text;
+  if (m_pendingLevelDownload) {
+    text = "Downloading level data...";
+  } else if (!m_pendingSongs.empty()) {
+    int const total = std::max(m_initialPendingSongCount,
+                               static_cast<int>(m_pendingSongs.size()));
+    int const completed =
+        std::max(0, total - static_cast<int>(m_pendingSongs.size()));
+    int const currentNum = std::min(total, completed + 1);
+    PendingSongDownload const &front = m_pendingSongs.front();
+
+    if (!front.downloadStarted) {
+      text = total > 1 ? ("Fetching song " + std::to_string(currentNum) + "/" +
+                          std::to_string(total) + "...")
+                       : "Fetching song info...";
+    } else {
+      int const pct = normalizeProgressPercent(front.lastProgress);
+      if (total > 1) {
+        text = "Downloading song " + std::to_string(currentNum) + "/" +
+               std::to_string(total);
+      } else {
+        text = "Downloading song";
+      }
+      if (pct > 0) {
+        text += " (" + std::to_string(pct) + "%)";
+      }
+      text += "...";
+    }
+
+    if (m_gameBootTimerDone || m_gameBootElapsed >= 1.6f) {
+#ifdef GEODE_IS_MOBILE
+      text += "  (Tap to skip)";
+#else
+      text += "  (Enter/Tap to skip)";
+#endif
+    }
+  }
+
+  if (text.empty()) {
+    destroyGameBootStatusLabel();
+    return;
+  }
+
+  cocos2d::CCSize winSize = m_winSize;
+  if (winSize.width <= 1.0f || winSize.height <= 1.0f) {
+    winSize = cocos2d::CCDirector::sharedDirector()->getWinSize();
+  }
+
+  if (!m_gameBootStatusLabel.fg) {
+    m_gameBootStatusLabel = createShadowedLabel(this, 520, text, 9.5f, 360.0f);
+    m_gameBootStatusLabel.setAnchorPoint(cocos2d::CCPoint(0.5f, 0.5f));
+  } else if (std::strcmp(m_gameBootStatusLabel.fg->getString(), text.c_str()) !=
+             0) {
+    applyShadowedLabelMetrics(m_gameBootStatusLabel, text, 9.5f, 360.0f);
+    m_gameBootStatusLabel.setAnchorPoint(cocos2d::CCPoint(0.5f, 0.5f));
+  }
+
+  // XMBGameBootNode sweeps to pure white, so keep the status text legible
+  // dark slate grey with a very faint shadow.
+  float const reveal =
+      m_gameBootTimerDone ? 1.0f : smoothstep(0.45f, 0.72f, m_gameBootElapsed);
+  GLubyte const fgAlpha = static_cast<GLubyte>(std::lround(230.0f * reveal));
+  GLubyte const shadowAlpha = static_cast<GLubyte>(std::lround(24.0f * reveal));
+
+  m_gameBootStatusLabel.setColor(cocos2d::ccColor3B{96, 104, 116});
+  m_gameBootStatusLabel.setPosition(
+      cocos2d::CCPoint(winSize.width * 0.5f, winSize.height * 0.14f));
+  m_gameBootStatusLabel.setOpacity(fgAlpha);
+  if (m_gameBootStatusLabel.shadow) {
+    m_gameBootStatusLabel.shadow->setOpacity(shadowAlpha);
+  }
+}
+
+void PSPXMBMenu::destroyGameBootStatusLabel() {
+  if (m_gameBootStatusLabel.fg) {
+    m_gameBootStatusLabel.fg->removeFromParentAndCleanup(true);
+    m_gameBootStatusLabel.fg = nullptr;
+  }
+  if (m_gameBootStatusLabel.shadow) {
+    m_gameBootStatusLabel.shadow->removeFromParentAndCleanup(true);
+    m_gameBootStatusLabel.shadow = nullptr;
+  }
+}
+
+// --- Level downloading & GameBoot -------------------------------------------
 
 void PSPXMBMenu::cancelLevelDownload() {
   m_pendingLevelDownload = false;
@@ -2543,8 +3881,12 @@ void PSPXMBMenu::levelDownloadFinished(GJGameLevel *level) {
   }
 
   m_pendingLevel = playable;
-  if (m_gameBootTimerDone) {
+  queueMissingSongsForLevel(playable);
+
+  if (m_gameBootTimerDone && !m_pendingSongDownload) {
     launchPendingPlayLayer();
+  } else {
+    updateGameBootStatusLabel();
   }
 }
 
@@ -2621,12 +3963,17 @@ void PSPXMBMenu::startGameBoot(GJGameLevel *level, int levelId,
   if (m_exiting || m_gameBootActive || !level)
     return;
 
+  savePersistedState();
+  flushModData(Mod::get());
+
   m_pendingLevelId = levelId;
   m_pendingLevel = level;
   m_pendingLevelDownload = needsDownload;
   m_gameBootActive = true;
   m_gameBootTimerDone = false;
+  m_gameBootElapsed = 0.0f;
   m_onlineDownloadElapsed = 0.0f;
+  clearPendingSongDownloads();
   finishExiting();
 
   if (needsDownload) {
@@ -2643,6 +3990,8 @@ void PSPXMBMenu::startGameBoot(GJGameLevel *level, int levelId,
     if (!m_gameBootActive) {
       return;
     }
+  } else {
+    queueMissingSongsForLevel(level);
   }
 
   if (auto *engine = FMODAudioEngine::sharedEngine()) {
@@ -2653,22 +4002,28 @@ void PSPXMBMenu::startGameBoot(GJGameLevel *level, int levelId,
   m_gameBootNode = XMBGameBootNode::create();
   if (!m_gameBootNode) {
     m_gameBootTimerDone = true;
-    if (!m_pendingLevelDownload) {
+    if (!m_pendingLevelDownload && !m_pendingSongDownload) {
       launchPendingPlayLayer();
+    } else {
+      updateGameBootStatusLabel();
     }
     return;
   }
   this->addChild(m_gameBootNode, 500);
+  updateGameBootStatusLabel();
   this->scheduleOnce(schedule_selector(PSPXMBMenu::finishGameBoot),
                      XMBGameBootNode::kDuration);
 }
 
 void PSPXMBMenu::failGameBoot(char const *message) {
   cancelLevelDownload();
+  clearPendingSongDownloads();
+  destroyGameBootStatusLabel();
   this->unschedule(schedule_selector(PSPXMBMenu::finishGameBoot));
 
   m_gameBootActive = false;
   m_gameBootTimerDone = false;
+  m_gameBootElapsed = 0.0f;
   m_pendingLevel = nullptr;
   m_pendingLevelId = 0;
 
@@ -2679,6 +4034,7 @@ void PSPXMBMenu::failGameBoot(char const *message) {
 
   m_exiting = false;
   m_hasTouched = false;
+  cancelGesture(this, true);
 
   if (auto *alert = FLAlertLayer::create("Level Unavailable", message, "OK")) {
     beginModal(alert);
@@ -2691,6 +4047,8 @@ void PSPXMBMenu::launchPendingPlayLayer() {
     return;
 
   cancelLevelDownload();
+  clearPendingSongDownloads();
+  destroyGameBootStatusLabel();
   this->unschedule(schedule_selector(PSPXMBMenu::finishGameBoot));
 
   geode::Ref<GJGameLevel> level = m_pendingLevel;
@@ -2709,6 +4067,7 @@ void PSPXMBMenu::launchPendingPlayLayer() {
 
   m_gameBootActive = false;
   m_gameBootTimerDone = false;
+  m_gameBootElapsed = 0.0f;
   m_pendingLevel = nullptr;
   m_pendingLevelId = 0;
   m_gameBootNode = nullptr;
@@ -2725,10 +4084,14 @@ void PSPXMBMenu::finishGameBoot(float) {
   if (!m_gameBootActive)
     return;
   m_gameBootTimerDone = true;
-  if (m_pendingLevelDownload)
+  if (m_pendingLevelDownload || m_pendingSongDownload) {
+    updateGameBootStatusLabel();
     return;
+  }
   launchPendingPlayLayer();
 }
+
+// --- Navigation & actions ---------------------------------------------------
 
 void PSPXMBMenu::setActiveCategory(int index, bool playSound) {
   int const count = static_cast<int>(m_categories.size());
@@ -2742,14 +4105,16 @@ void PSPXMBMenu::setActiveCategory(int index, bool playSound) {
     closeGameSubmenu(false);
   }
 
+  stopGestureInertia(this);
+
   int const previous = m_activeCategory;
   m_activeCategory = index;
   m_activeItem = m_itemIndexByCategory[index];
   int const itemCount = static_cast<int>(m_categories[index].items.size());
   m_activeItem = std::clamp(m_activeItem, 0, std::max(0, itemCount - 1));
-  m_hasTouched = false;
 
   rebuildItemVisuals();
+  savePersistedState();
   if (playSound)
     playSfx(index > previous ? "move_down" : "move_up");
 }
@@ -2783,7 +4148,15 @@ void PSPXMBMenu::moveItem(int delta) {
 
   m_activeItem = next;
   m_itemIndexByCategory[m_activeCategory] = next;
+  if (m_activeCategory == categoryIndexById("game") && next > 0) {
+    if (m_gameSubmenu == GameSubmenu::OfficialLevels) {
+      m_officialLevelLastIndex = next;
+    } else if (m_gameSubmenu == GameSubmenu::SearchOnline) {
+      m_searchOnlineLastIndex = next;
+    }
+  }
   updateItemTargets(false);
+  savePersistedState();
   playSfx(delta > 0 ? "move_down" : "move_up");
 }
 
@@ -2823,8 +4196,8 @@ void PSPXMBMenu::activateCurrentItem() {
   }
 
   if (item.action == Action::OpenOnlineLevel) {
-    openOnlineLevel(
-        item.argument.empty() ? -1 : std::atoi(item.argument.c_str()));
+    openOnlineLevel(item.argument.empty() ? -1
+                                          : std::atoi(item.argument.c_str()));
     return;
   }
 
@@ -2843,6 +4216,7 @@ void PSPXMBMenu::activateCurrentItem() {
   if (item.action == Action::OnlineNextPage) {
     if (canGoNextPage()) {
       playSfx("confirm");
+      m_pendingRestoreOnlineItemIndex = -1;
       fetchOnlineLevelsPage(m_onlinePage + 1, false);
     } else {
       playSfx("cancel");
@@ -2853,6 +4227,7 @@ void PSPXMBMenu::activateCurrentItem() {
   if (item.action == Action::OnlinePrevPage) {
     if (canGoPrevPage()) {
       playSfx("confirm");
+      m_pendingRestoreOnlineItemIndex = -1;
       fetchOnlineLevelsPage(m_onlinePage - 1, false);
     } else {
       playSfx("cancel");
@@ -2920,6 +4295,7 @@ void PSPXMBMenu::finishExiting() {
   cancelOnlineRequest();
   m_exiting = true;
   m_hasTouched = false;
+  cancelGesture(this, true);
 }
 
 void PSPXMBMenu::changeToScene(cocos2d::CCScene *nextScene) {
@@ -2932,7 +4308,10 @@ void PSPXMBMenu::changeToScene(cocos2d::CCScene *nextScene) {
     }
     return;
   }
+  savePersistedState();
+  flushModData(Mod::get());
   cancelLevelDownload();
+  clearPendingSongDownloads();
   finishExiting();
   auto *transition = cocos2d::CCTransitionFade::create(0.25f, nextScene);
   if (transition) {
@@ -2945,7 +4324,10 @@ void PSPXMBMenu::changeToScene(cocos2d::CCScene *nextScene) {
 void PSPXMBMenu::exitToMainMenu() {
   if (m_exiting)
     return;
+  savePersistedState();
+  flushModData(Mod::get());
   cancelLevelDownload();
+  clearPendingSongDownloads();
   finishExiting();
   pspxmb::suppressNextMainMenuRedirect();
 
@@ -3083,6 +4465,7 @@ void PSPXMBMenu::beginModal(cocos2d::CCNode *modal) {
   m_modalTag = kModalTag;
   m_modalInputSuspended = true;
   m_hasTouched = false;
+  cancelGesture(this, true);
   this->setTouchEnabled(false);
   this->setKeyboardEnabled(false);
   this->setKeypadEnabled(false);
@@ -3128,8 +4511,19 @@ void PSPXMBMenu::playSfx(std::string_view name) {
   }
 }
 
+// --- Input & gesture system -------------------------------------------------
+
 void PSPXMBMenu::keyDown(cocos2d::enumKeyCodes key, double timestamp) {
   (void)timestamp;
+  if (m_gameBootActive && m_pendingSongDownload) {
+    if (m_gameBootElapsed >= kSongSkipUnlockSeconds &&
+        (key == cocos2d::KEY_Enter || key == cocos2d::KEY_Space ||
+         key == cocos2d::KEY_Escape || key == cocos2d::KEY_Backspace)) {
+      skipPendingSongWait();
+    }
+    return;
+  }
+
   if (m_exiting || m_modalInputSuspended || sceneTransitionActive())
     return;
 
@@ -3141,6 +4535,8 @@ void PSPXMBMenu::keyDown(cocos2d::enumKeyCodes key, double timestamp) {
     }
     return;
   }
+
+  stopGestureInertia(this);
 
   switch (key) {
   case cocos2d::KEY_Left:
@@ -3173,6 +4569,13 @@ void PSPXMBMenu::keyDown(cocos2d::enumKeyCodes key, double timestamp) {
 }
 
 void PSPXMBMenu::keyBackClicked() {
+  if (m_gameBootActive && m_pendingSongDownload) {
+    if (m_gameBootElapsed >= kSongSkipUnlockSeconds) {
+      skipPendingSongWait();
+    }
+    return;
+  }
+
   if (sceneTransitionActive())
     return;
   if (m_bootActive && m_bootTime < XMBBootNode::kInputUnlockTime) {
@@ -3186,9 +4589,39 @@ void PSPXMBMenu::keyBackClicked() {
 bool PSPXMBMenu::ccTouchBegan(cocos2d::CCTouch *touch,
                               cocos2d::CCEvent *event) {
   (void)event;
-  if (m_exiting || m_modalInputSuspended || sceneTransitionActive() || !touch)
+  if (!touch)
     return false;
-  m_touchStart = touch->getLocation();
+
+  if (m_gameBootActive && m_pendingSongDownload) {
+    GestureState &g = getGestureState(this);
+    resetGestureTouch(g);
+    g.active = true;
+    g.skipSongOnTap = true;
+    g.startPos = touch->getLocation();
+    g.lastPos = g.startPos;
+    m_touchStart = g.startPos;
+    m_hasTouched = true;
+    return true;
+  }
+
+  if (m_exiting || m_modalInputSuspended || sceneTransitionActive())
+    return false;
+
+  GestureState &g = getGestureState(this);
+  resetGestureTouch(g);
+  g.inertiaActive = false;
+  g.inertiaVelocity = 0.0f;
+  g.inertiaAccumulated = 0.0f;
+
+  g.active = true;
+  g.startPos = touch->getLocation();
+  g.lastPos = g.startPos;
+  g.lastSampleTime = std::chrono::steady_clock::now();
+  g.hasSampleTime = true;
+  g.edgeBackCandidate = (m_gameSubmenu != GameSubmenu::None) &&
+                        (g.startPos.x <= std::max(28.0f, 30.0f * m_scale));
+
+  m_touchStart = g.startPos;
   m_hasTouched = true;
   return true;
 }
@@ -3199,12 +4632,100 @@ void PSPXMBMenu::ccTouchMoved(cocos2d::CCTouch *touch,
   if (!m_hasTouched || !touch)
     return;
 
+  GestureState &g = getGestureState(this);
+  if (!g.active)
+    return;
+
   cocos2d::CCPoint const current = touch->getLocation();
-  float const dx = current.x - m_touchStart.x;
-  float const dy = current.y - m_touchStart.y;
-  float const threshold = std::max(8.0f, 10.0f * m_scale);
-  if (dx * dx + dy * dy > threshold * threshold) {
+  float const dxTotal = current.x - g.startPos.x;
+  float const dyTotal = current.y - g.startPos.y;
+
+  if (g.skipSongOnTap) {
+    float const slop = std::max(16.0f, 18.0f * m_scale);
+    if (dxTotal * dxTotal + dyTotal * dyTotal > slop * slop) {
+      g.skipSongOnTap = false;
+      g.active = false;
+      m_hasTouched = false;
+    }
+    return;
+  }
+
+  if (m_exiting || m_modalInputSuspended || sceneTransitionActive()) {
+    resetGestureTouch(g);
     m_hasTouched = false;
+    return;
+  }
+
+  float const dx = current.x - g.lastPos.x;
+  float const dy = current.y - g.lastPos.y;
+  auto const now = std::chrono::steady_clock::now();
+  if (g.hasSampleTime) {
+    float const dt =
+        std::chrono::duration<float>(now - g.lastSampleTime).count();
+    if (dt > 0.001f && dt < 0.25f) {
+      float const instVx = dx / dt;
+      float const instVy = dy / dt;
+      g.velocityX = g.velocityX * 0.35f + instVx * 0.65f;
+      g.velocityY = g.velocityY * 0.35f + instVy * 0.65f;
+    }
+  }
+  g.lastPos = current;
+  g.lastSampleTime = now;
+  g.hasSampleTime = true;
+
+  if (m_bootActive && m_bootTime < XMBBootNode::kInputUnlockTime)
+    return;
+
+  float const lockThreshold = std::max(12.0f, 12.0f * m_scale);
+  if (!g.locked) {
+    if (dxTotal * dxTotal + dyTotal * dyTotal < lockThreshold * lockThreshold) {
+      return;
+    }
+    g.locked = true;
+    if (std::abs(dxTotal) >= std::abs(dyTotal) * 1.15f) {
+      g.axis = GestureState::Axis::Horizontal;
+      g.accumulated = dxTotal;
+    } else {
+      g.axis = GestureState::Axis::Vertical;
+      g.accumulated = dyTotal;
+    }
+  } else {
+    g.accumulated += (g.axis == GestureState::Axis::Horizontal) ? dx : dy;
+  }
+
+  // Left-edge swipe right returns from submenus.
+  if (g.edgeBackCandidate && !g.edgeBackTriggered &&
+      g.axis == GestureState::Axis::Horizontal && dxTotal > 0.0f) {
+    float const edgeBackPx = std::max(50.0f, 54.0f * m_scale);
+    if (dxTotal >= edgeBackPx &&
+        std::abs(dyTotal) <= std::abs(dxTotal) * 0.65f) {
+      g.edgeBackTriggered = true;
+      resetGestureTouch(g);
+      m_hasTouched = false;
+      handleBack();
+    }
+    return;
+  }
+
+  if (g.axis == GestureState::Axis::Vertical) {
+    float const itemStepPx = std::max(22.0f, 26.0f * m_scale);
+    while (std::abs(g.accumulated) >= itemStepPx) {
+      // Natural touch scrolling: dragging finger UP (dy > 0 in Cocos2d Y-up)
+      // moves down the item list (+1).
+      int const dir = g.accumulated > 0.0f ? 1 : -1;
+      g.accumulated -= static_cast<float>(dir) * itemStepPx;
+      ++g.stepsEmitted;
+      moveItem(dir);
+    }
+  } else if (g.axis == GestureState::Axis::Horizontal) {
+    float const catStepPx = std::max(44.0f, 52.0f * m_scale);
+    while (std::abs(g.accumulated) >= catStepPx) {
+      // Dragging finger LEFT (dx < 0) brings the next category (+1) into focus.
+      int const dir = g.accumulated < 0.0f ? 1 : -1;
+      g.accumulated += static_cast<float>(dir) * catStepPx;
+      ++g.stepsEmitted;
+      moveCategory(dir);
+    }
   }
 }
 
@@ -3215,18 +4736,83 @@ void PSPXMBMenu::ccTouchEnded(cocos2d::CCTouch *touch,
     return;
   m_hasTouched = false;
 
+  GestureState &g = getGestureState(this);
+  if (!g.active)
+    return;
+
+  bool const wasSkipSongTap = g.skipSongOnTap;
+  bool const wasLocked = g.locked;
+  bool const wasEdgeBackCandidate = g.edgeBackCandidate;
+  bool const wasEdgeBackTriggered = g.edgeBackTriggered;
+  GestureState::Axis const axis = g.axis;
+  int const stepsEmitted = g.stepsEmitted;
+  float const vx = g.velocityX;
+  float const vy = g.velocityY;
+  cocos2d::CCPoint const startPos = g.startPos;
+  cocos2d::CCPoint const current = touch->getLocation();
+  float const dxTotal = current.x - startPos.x;
+  float const dyTotal = current.y - startPos.y;
+
+  resetGestureTouch(g);
+
+  if (wasSkipSongTap) {
+    if (m_gameBootActive && m_pendingSongDownload &&
+        m_gameBootElapsed >= kSongSkipUnlockSeconds) {
+      skipPendingSongWait();
+    }
+    return;
+  }
+
   if (m_bootActive && m_bootTime < XMBBootNode::kInputUnlockTime) {
     if (m_bootTime >= 0.35f)
       skipColdBoot();
     return;
   }
 
-  cocos2d::CCPoint const current = touch->getLocation();
-  float const dx = current.x - m_touchStart.x;
-  float const dy = current.y - m_touchStart.y;
-  float const threshold = std::max(8.0f, 10.0f * m_scale);
-  if (dx * dx + dy * dy <= threshold * threshold) {
-    handleClickAt(m_touchStart);
+  if (wasEdgeBackTriggered || m_exiting || m_modalInputSuspended ||
+      sceneTransitionActive())
+    return;
+
+  float const tapSlop = std::max(12.0f, 12.0f * m_scale);
+  if (!wasLocked &&
+      dxTotal * dxTotal + dyTotal * dyTotal <= tapSlop * tapSlop) {
+    handleClickAt(startPos);
+    return;
+  }
+
+  float const scaleFactor = std::max(0.75f, m_scale);
+  if (axis == GestureState::Axis::Vertical) {
+    float const quickSwipePx = std::max(20.0f, 22.0f * m_scale);
+    if (stepsEmitted == 0 && std::abs(dyTotal) >= quickSwipePx) {
+      moveItem(dyTotal > 0.0f ? 1 : -1);
+    }
+
+    float const minFlickSpeed = 240.0f * scaleFactor;
+    if (std::abs(vy) >= minFlickSpeed) {
+      float const maxSpeed = 1800.0f * scaleFactor;
+      g.inertiaActive = true;
+      g.inertiaVelocity = std::clamp(vy, -maxSpeed, maxSpeed);
+      g.inertiaAccumulated = 0.0f;
+    }
+    return;
+  }
+
+  if (axis == GestureState::Axis::Horizontal) {
+    if (wasEdgeBackCandidate && dxTotal > 0.0f) {
+      if (dxTotal >= std::max(38.0f, 40.0f * m_scale) ||
+          vx >= 320.0f * scaleFactor) {
+        handleBack();
+      }
+      return;
+    }
+    if (stepsEmitted == 0) {
+      float const quickCatPx = std::max(30.0f, 34.0f * m_scale);
+      float const minCatFlick = 280.0f * scaleFactor;
+      if (std::abs(dxTotal) >= quickCatPx || std::abs(vx) >= minCatFlick) {
+        float const metric = std::abs(dxTotal) >= quickCatPx ? dxTotal : vx;
+        moveCategory(metric < 0.0f ? 1 : -1);
+      }
+    }
   }
 }
 
@@ -3235,6 +4821,7 @@ void PSPXMBMenu::ccTouchCancelled(cocos2d::CCTouch *touch,
   (void)touch;
   (void)event;
   m_hasTouched = false;
+  cancelGesture(this, true);
 }
 
 void PSPXMBMenu::handleClickAt(cocos2d::CCPoint const &screenPoint) {
@@ -3272,7 +4859,15 @@ void PSPXMBMenu::handleClickAt(cocos2d::CCPoint const &screenPoint) {
       int const previous = m_activeItem;
       m_activeItem = i;
       m_itemIndexByCategory[m_activeCategory] = i;
+      if (m_activeCategory == categoryIndexById("game") && i > 0) {
+        if (m_gameSubmenu == GameSubmenu::OfficialLevels) {
+          m_officialLevelLastIndex = i;
+        } else if (m_gameSubmenu == GameSubmenu::SearchOnline) {
+          m_searchOnlineLastIndex = i;
+        }
+      }
       updateItemTargets(false);
+      savePersistedState();
       playSfx(i > previous ? "move_down" : "move_up");
     }
     return;
@@ -3301,20 +4896,66 @@ void PSPXMBMenu::update(float dt) {
   if (!m_loader)
     return;
 
+  float const clampedDt = std::min(std::max(dt, 0.0f), 0.1f);
+
   if (m_modalInputSuspended) {
     updateModalState();
   }
-  if (m_gameBootActive && m_pendingLevelDownload) {
-    m_onlineDownloadElapsed += std::min(std::max(dt, 0.0f), 0.1f);
-    if (m_onlineDownloadElapsed >= kOnlineTimeoutSeconds) {
-      failGameBoot("Level download timed out. Please try again.");
-      return;
+
+  if (m_gameBootActive) {
+    m_gameBootElapsed += clampedDt;
+    if (m_pendingLevelDownload) {
+      m_onlineDownloadElapsed += clampedDt;
+      if (m_onlineDownloadElapsed >= kOnlineTimeoutSeconds) {
+        failGameBoot("Level download timed out. Please try again.");
+        return;
+      }
+    }
+    if (m_pendingSongDownload) {
+      updatePendingSongDownloads(clampedDt);
+      if (!m_gameBootActive)
+        return;
     }
   }
+
   if (m_exiting)
     return;
 
-  m_pulseTime += std::min(std::max(dt, 0.0f), 0.1f);
+  updateLevelPreview(clampedDt);
+
+  m_pulseTime += clampedDt;
+
+  // Apply post-flick vertical inertia scrolling.
+  if (!m_modalInputSuspended && !m_bootActive) {
+    auto &states = gestureStates();
+    auto it = states.find(this);
+    if (it != states.end() && it->second.inertiaActive) {
+      GestureState &g = it->second;
+      float const stepDt = std::min(clampedDt, 0.05f);
+      float const itemStepPx = std::max(24.0f, 28.0f * m_scale);
+      g.inertiaAccumulated += g.inertiaVelocity * stepDt;
+
+      bool hitBound = false;
+      while (std::abs(g.inertiaAccumulated) >= itemStepPx) {
+        int const dir = g.inertiaAccumulated > 0.0f ? 1 : -1;
+        g.inertiaAccumulated -= static_cast<float>(dir) * itemStepPx;
+        int const before = m_activeItem;
+        moveItem(dir);
+        if (m_activeItem == before) {
+          hitBound = true;
+          break;
+        }
+      }
+
+      g.inertiaVelocity *= std::exp(-5.5f * stepDt);
+      float const stopThreshold = 80.0f * std::max(0.75f, m_scale);
+      if (hitBound || std::abs(g.inertiaVelocity) < stopThreshold) {
+        g.inertiaActive = false;
+        g.inertiaVelocity = 0.0f;
+        g.inertiaAccumulated = 0.0f;
+      }
+    }
+  }
 
   m_clockAccumulator += dt;
   if (m_clockAccumulator >= 0.25f) {
@@ -3329,12 +4970,13 @@ void PSPXMBMenu::update(float dt) {
   }
 
   if (m_onlineLoading) {
-    m_onlineLoadElapsed += std::min(std::max(dt, 0.0f), 0.1f);
+    m_onlineLoadElapsed += clampedDt;
     if (m_onlineLoadElapsed >= kOnlineTimeoutSeconds) {
       cancelOnlineRequest();
+      m_pendingRestoreOnlineItemIndex = -1;
       m_onlineLevels.clear();
       m_onlineError = "Request timed out. Press Enter to retry.";
-      rebuildOnlineLevelItems(false);
+      rebuildOnlineLevelItems(false, -1);
     }
   }
 

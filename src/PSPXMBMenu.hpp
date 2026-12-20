@@ -26,6 +26,12 @@ void markColdBootPending();
 bool consumeColdBootPending();
 bool isColdBootPending();
 
+struct LevelPreviewPalette {
+  bool fromLevelData = false;
+  cocos2d::ccColor3B background{24, 128, 224};
+  cocos2d::ccColor3B ground{12, 64, 140};
+};
+
 class PSPXMBMenu final : public cocos2d::CCLayer,
                          public LevelManagerDelegate,
                          public LevelDownloadDelegate {
@@ -98,6 +104,12 @@ private:
     OnlineLevels,
   };
 
+  enum class GestureAxis {
+    None,
+    Horizontal,
+    Vertical,
+  };
+
   struct ItemDef {
     std::string id;
     std::string label;
@@ -114,6 +126,15 @@ private:
     bool hasPageInfo = false;
     bool hasMore = false;
     std::chrono::steady_clock::time_point fetchedAt{};
+  };
+
+  struct PendingSongDownload {
+    int songId = 0;
+    bool infoRequested = false;
+    bool downloadStarted = false;
+    float lastProgress = 0.0f;
+    float stallElapsed = 0.0f;
+    float totalElapsed = 0.0f;
   };
 
   struct CategoryDef {
@@ -227,6 +248,7 @@ private:
   void updateModalState();
   bool isModalOpen() const;
 
+  void resetGestureState();
   void moveCategory(int delta);
   void moveItem(int delta);
   void setActiveCategory(int index, bool playSound);
@@ -261,7 +283,21 @@ private:
   void handleOnlineLevelsLoaded(cocos2d::CCArray *levels, char const *key);
   void handleOnlineLevelsFailed(char const *key);
   void handleOnlinePageInfo(std::string const &info, char const *key);
-  void rebuildOnlineLevelItems(bool preserveSelection = false);
+  void savePersistedState();
+  void restorePersistedState();
+  void rebuildOnlineLevelItems(bool preserveSelection = false,
+                               int overrideSelection = -1);
+  void queueMissingSongsForLevel(GJGameLevel *level);
+  void updatePendingSongDownloads(float dt);
+  void clearPendingSongDownloads();
+  void skipPendingSongWait();
+  void updateGameBootStatusLabel();
+  void destroyGameBootStatusLabel();
+  LevelPreviewPalette resolveLevelPreviewPalette(GJGameLevel *level,
+                                                 int levelId, bool official);
+  void refreshLevelPreviewTarget();
+  void applyLevelPreviewVisuals();
+  void updateLevelPreview(float dt);
   std::vector<ItemDef> buildOnlineLevelItems() const;
   std::string formatOnlineCategoryLabel() const;
   std::string onlineCacheKey(int page) const;
@@ -300,13 +336,21 @@ private:
   std::string m_lastLoadedSearchKey;
   std::vector<geode::Ref<GJGameLevel>> m_onlineLevels;
   std::unordered_map<std::string, OnlinePageCacheEntry> m_onlinePageCache;
+  int m_pendingRestoreOnlineItemIndex = -1;
+  bool m_needsDeferredOnlineFetch = false;
   int m_pendingLevelId = 0;
   geode::Ref<GJGameLevel> m_pendingLevel;
   bool m_pendingLevelDownload = false;
+  std::vector<PendingSongDownload> m_pendingSongs;
+  bool m_pendingSongDownload = false;
+  float m_songPollAccumulator = 0.0f;
+  float m_gameBootElapsed = 0.0f;
+  int m_initialPendingSongCount = 0;
   bool m_gameBootActive = false;
   bool m_gameBootTimerDone = false;
   float m_onlineDownloadElapsed = 0.0f;
   XMBGameBootNode *m_gameBootNode = nullptr;
+  ShadowedLabel m_gameBootStatusLabel;
   int m_activeCategory = 0;
   int m_activeItem = 0;
   float m_displayCategory = 0.0f;
@@ -325,8 +369,20 @@ private:
   float m_batteryLevel = 0.8f;
   bool m_batteryCharging = false;
   std::string m_lastClockText;
+
   bool m_hasTouched = false;
-  cocos2d::CCPoint m_touchStart;
+  int m_activeTouchId = -1;
+  GestureAxis m_gestureAxis = GestureAxis::None;
+  bool m_gestureStepped = false;
+  bool m_touchForBootSkip = false;
+  cocos2d::CCPoint m_touchStart{};
+  cocos2d::CCPoint m_prevTouchPos{};
+  cocos2d::CCPoint m_touchLastVelPos{};
+  cocos2d::CCPoint m_touchVelocity{};
+  float m_dragAccumX = 0.0f;
+  float m_dragAccumY = 0.0f;
+  std::chrono::steady_clock::time_point m_touchLastVelTime{};
+
   int m_modalTag = 0;
   bool m_modalInputSuspended = false;
 
@@ -340,7 +396,13 @@ private:
 
   cocos2d::CCLayerGradient *m_gradient = nullptr;
   cocos2d::CCSprite *m_backdropSprite = nullptr;
+  cocos2d::CCLayerGradient *m_previewGradient = nullptr;
   XMBWaveNode *m_wave = nullptr;
+  ThemeColors m_levelPreviewColors{};
+  bool m_previewActive = false;
+  float m_previewOpacity = 0.0f;
+  std::unordered_map<int, LevelPreviewPalette> m_officialPreviewCache;
+  std::unordered_map<int, LevelPreviewPalette> m_onlinePreviewCache;
   cocos2d::CCNode *m_nativeLayer = nullptr;
   cocos2d::CCNode *m_uiRoot = nullptr;
 
