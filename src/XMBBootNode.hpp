@@ -6,6 +6,10 @@
 //   1.55s - 2.20s : Text fades out, horizontal streaks shift cyan-blue, glow deepens
 //   2.20s - 3.45s : Black lifts into the bright wave backdrop with a cyan crest bloom
 //   3.55s - 4.45s : XMB UI fades smoothly into focus (driven by PSPXMBMenu)
+//
+// XMBGameBootNode is the short PSP "gameboot" splash used when launching a
+// level: smooth shader orbs rushing into a white screen -> grey PSP logo with a
+// pearl specular sheen. It is timed to resources/launch_lvl.ogg.
 
 #include "XMBAssetLoader.hpp"
 
@@ -78,6 +82,38 @@ private:
     cocos2d::CCSprite* m_logoSprite = nullptr;
     cocos2d::CCLabelBMFont* m_logoText = nullptr;
     std::vector<cocos2d::CCLabelBMFont*> m_logoGlow;
+};
+
+class XMBGameBootNode final : public cocos2d::CCNode {
+public:
+    // launch_lvl.ogg is 2.11s; give it a tiny tail so the splash does not cut
+    // the audio off abruptly.
+    static constexpr float kDuration = 2.15f;
+
+    static XMBGameBootNode* create();
+
+    bool init() override;
+    void update(float dt) override;
+    void draw() override;
+
+private:
+    XMBGameBootNode() = default;
+
+    void refreshVisuals();
+    void drawShine(float t, float start, float end, float strength);
+
+    cocos2d::CCSize m_winSize{};
+    float m_fitScale = 1.0f;
+    float m_elapsed = 0.0f;
+    float m_logoBaseScale = 1.0f;
+    float m_taglineBaseScale = 1.0f;
+
+    cocos2d::CCLayerGradient* m_background = nullptr;
+    cocos2d::CCDrawNode* m_blobs = nullptr;
+    cocos2d::CCLayerColor* m_whiteOverlay = nullptr;
+    cocos2d::CCLabelBMFont* m_logo = nullptr;
+    cocos2d::CCLabelBMFont* m_tagline = nullptr;
+    cocos2d::CCDrawNode* m_shine = nullptr;
 };
 
 } // namespace pspxmb

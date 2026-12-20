@@ -132,6 +132,14 @@ constexpr PackedIconRule kPackedIconRules[] = {
 };
 
 std::string_view packedIconFile(std::string_view iconName) {
+    // Every official/main level row in the in-XMB level selection shares the
+    // UMD disc icon.
+    if (iconName.starts_with("sub_main-level-")) {
+        return "tex_umd.32bit.png";
+    }
+    if (iconName.starts_with("sub_search-")) {
+        return "tex_browser.32bit.png";
+    }
     for (auto const& rule : kPackedIconRules) {
         if (rule.icon == iconName) return rule.file;
     }
@@ -442,7 +450,7 @@ void XMBAssetLoader::stageSfx() {
 
     static constexpr std::string_view kSfxNames[] = {
         "boot", "move", "move_up", "move_down", "up", "down",
-        "confirm", "cancel", "option",
+        "confirm", "cancel", "option", "launch", "launch_lvl",
     };
     for (auto const& name : kSfxNames) {
         std::string relative = "sfx/";
@@ -499,6 +507,10 @@ void XMBAssetLoader::stageSfx() {
     // psp_xmb/sfx/ keep overriding them; the legacy move.wav still drives both
     // movement directions when present.
     setIfMissing("boot", packedSfx("intro.ogg"));
+
+    setIfMissing("launch", getStaged("launch_lvl"));
+    setIfMissing("launch", packedSfx("launch_lvl.ogg"));
+    setIfMissing("launch_lvl", packedSfx("launch_lvl.ogg"));
 
     setIfMissing("up", getStaged("up"));
     setIfMissing("up", packedSfx("up.ogg"));

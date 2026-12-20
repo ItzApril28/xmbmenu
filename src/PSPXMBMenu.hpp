@@ -5,9 +5,16 @@
 #include "XMBWaveNode.hpp"
 
 #include <Geode/Geode.hpp>
+#include <Geode/binding/GJGameLevel.hpp>
+#include <Geode/binding/GJSearchObject.hpp>
+#include <Geode/binding/LevelDownloadDelegate.hpp>
+#include <Geode/binding/LevelManagerDelegate.hpp>
 #include <cocos2d.h>
 
+#include <chrono>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace pspxmb {
@@ -19,16 +26,32 @@ void markColdBootPending();
 bool consumeColdBootPending();
 bool isColdBootPending();
 
-class PSPXMBMenu final : public cocos2d::CCLayer {
+class PSPXMBMenu final : public cocos2d::CCLayer,
+                         public LevelManagerDelegate,
+                         public LevelDownloadDelegate {
 public:
   static cocos2d::CCScene *scene(bool playBoot = false);
   static PSPXMBMenu *create(bool playBoot = false);
+
+  ~PSPXMBMenu() override;
 
   bool init() override;
   bool initWithBoot(bool playBoot);
   void onEnter() override;
   void onExit() override;
   void update(float dt) override;
+
+  // LevelManagerDelegate callbacks (Geode v5 / GD 2.2091 signatures).
+  void loadLevelsFinished(cocos2d::CCArray *levels, char const *key) override;
+  void loadLevelsFailed(char const *key) override;
+  void loadLevelsFinished(cocos2d::CCArray *levels, char const *key,
+                          int type) override;
+  void loadLevelsFailed(char const *key, int type) override;
+  void setupPageInfo(std::string info, char const *key);
+
+  // LevelDownloadDelegate callbacks (Geode v5 / GD 2.2091 signatures).
+  void levelDownloadFinished(GJGameLevel *level) override;
+  void levelDownloadFailed(int levelId) override;
 
   void keyDown(cocos2d::enumKeyCodes key, double timestamp) override;
   void keyBackClicked() override;
@@ -58,6 +81,21 @@ private:
     ReplayStartup,
     About,
     ExitMenu,
+    LaunchOfficialLevel,
+    BackToGame,
+    OpenSearchOption,
+    OpenOnlineLevel,
+    OnlineNextPage,
+    OnlinePrevPage,
+    BackToSearchOnline,
+    RetryOnlinePage,
+  };
+
+  enum class GameSubmenu {
+    None,
+    OfficialLevels,
+    SearchOnline,
+    OnlineLevels,
   };
 
   struct ItemDef {
@@ -66,6 +104,16 @@ private:
     std::string subtitle;
     std::string argument;
     Action action = Action::About;
+    std::string statusLine{};
+  };
+
+  struct OnlinePageCacheEntry {
+    std::vector<geode::Ref<GJGameLevel>> levels;
+    int totalLevels = -1;
+    int pageSize = 10;
+    bool hasPageInfo = false;
+    bool hasMore = false;
+    std::chrono::steady_clock::time_point fetchedAt{};
   };
 
   struct CategoryDef {
@@ -101,6 +149,9 @@ private:
   struct ItemVisual {
     cocos2d::CCNode *root = nullptr;
     ShadowedLabel label;
+    ShadowedLabel statusLabel;
+    bool hasStatus = false;
+    float labelOffsetX = 0.0f;
     cocos2d::CCDrawNode *badge = nullptr;
     cocos2d::ccColor3B badgeColor{};
     bool hasBadge = false;
@@ -194,8 +245,68 @@ private:
   void openOptions();
   void finishExiting();
 
+  int categoryIndexById(std::string_view id) const;
+  int gameItemIndexById(std::string_view id) const;
+  int searchOnlineItemIndexById(std::string_view id) const;
+  void setCategoryLabel(int categoryIndex, std::string const &label);
+  void openGameSubmenu(GameSubmenu submenu);
+  void closeGameSubmenu(bool refreshVisuals = true);
+  void openSearchOnlineMenu();
+  void openSearchOption(std::string_view optionId);
+  void openOnlineLevelsTab(std::string_view tabId, std::string_view tabLabel,
+                           SearchType searchType);
+  void closeOnlineLevelsSubmenu(bool refreshVisuals = true);
+  void fetchOnlineLevelsPage(int page, bool forceRefresh);
+  void cancelOnlineRequest();
+  void handleOnlineLevelsLoaded(cocos2d::CCArray *levels, char const *key);
+  void handleOnlineLevelsFailed(char const *key);
+  void handleOnlinePageInfo(std::string const &info, char const *key);
+  void rebuildOnlineLevelItems(bool preserveSelection = false);
+  std::vector<ItemDef> buildOnlineLevelItems() const;
+  std::string formatOnlineCategoryLabel() const;
+  std::string onlineCacheKey(int page) const;
+  bool canGoNextPage() const;
+  bool canGoPrevPage() const;
+  void openOnlineLevel(int index);
+  void startOfficialLevel(int levelId);
+  void startGameBoot(GJGameLevel *level, int levelId, bool needsDownload);
+  void cancelLevelDownload();
+  void launchPendingPlayLayer();
+  void failGameBoot(char const *message);
+  void finishGameBoot(float);
+
   std::vector<CategoryDef> m_categories;
+  std::vector<ItemDef> m_gameItems;
+  std::vector<ItemDef> m_officialLevelItems;
+  std::vector<ItemDef> m_searchOnlineItems;
   std::vector<int> m_itemIndexByCategory;
+  GameSubmenu m_gameSubmenu = GameSubmenu::None;
+  int m_officialLevelLastIndex = 1;
+  int m_searchOnlineLastIndex = 1;
+
+  std::string m_onlineTabId;
+  std::string m_onlineTabLabel;
+  std::string m_onlineTabReturnId;
+  SearchType m_onlineSearchType = SearchType::Downloaded;
+  int m_onlinePage = 0;
+  int m_onlineTotalLevels = -1;
+  int m_onlinePageSize = 10;
+  bool m_onlineHasPageInfo = false;
+  bool m_onlineHasMore = false;
+  bool m_onlineLoading = false;
+  float m_onlineLoadElapsed = 0.0f;
+  std::string m_onlineError;
+  std::string m_pendingSearchKey;
+  std::string m_lastLoadedSearchKey;
+  std::vector<geode::Ref<GJGameLevel>> m_onlineLevels;
+  std::unordered_map<std::string, OnlinePageCacheEntry> m_onlinePageCache;
+  int m_pendingLevelId = 0;
+  geode::Ref<GJGameLevel> m_pendingLevel;
+  bool m_pendingLevelDownload = false;
+  bool m_gameBootActive = false;
+  bool m_gameBootTimerDone = false;
+  float m_onlineDownloadElapsed = 0.0f;
+  XMBGameBootNode *m_gameBootNode = nullptr;
   int m_activeCategory = 0;
   int m_activeItem = 0;
   float m_displayCategory = 0.0f;

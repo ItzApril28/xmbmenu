@@ -17,6 +17,8 @@
 	"resources": {
 		"files": [
 			"resources/*.ogg",
+			"resources/*.fnt",
+			"resources/*.png",
 			"resources/png/*.png"
 		]
 	},
@@ -59,7 +61,7 @@
 		"play-sfx": {
 			"type": "bool",
 			"name": "Play Sound Cues",
-			"description": "Play the bundled PSP startup and navigation sounds (intro/up/down/cancel) plus optional local WAV overrides from psp_xmb/sfx. Missing or invalid audio is silently ignored.",
+			"description": "Play the bundled PSP startup, gameboot and navigation sounds (intro/launch_lvl/up/down/cancel) plus optional local WAV overrides from psp_xmb/sfx. Missing or invalid audio is silently ignored.",
 			"default": true
 		}
 	}

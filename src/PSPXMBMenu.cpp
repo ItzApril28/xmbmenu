@@ -5,11 +5,14 @@
 #include <Geode/binding/FMODAudioEngine.hpp>
 #include <Geode/binding/GJAccountManager.hpp>
 #include <Geode/binding/GJGarageLayer.hpp>
+#include <Geode/binding/GameLevelManager.hpp>
 #include <Geode/binding/GameManager.hpp>
+#include <Geode/binding/GJSearchObject.hpp>
+#include <Geode/binding/LevelInfoLayer.hpp>
 #include <Geode/binding/LevelSearchLayer.hpp>
-#include <Geode/binding/LevelSelectLayer.hpp>
 #include <Geode/binding/MenuLayer.hpp>
 #include <Geode/binding/OptionsLayer.hpp>
+#include <Geode/binding/PlayLayer.hpp>
 #include <Geode/binding/ProfilePage.hpp>
 
 #include <Geode/cocos/include/ccMacros.h>
@@ -18,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <string>
@@ -37,6 +41,9 @@ constexpr float kPspWidth = 480.0f;
 constexpr float kPspHeight = 272.0f;
 constexpr float kPi = 3.14159265358979323846f;
 constexpr int kModalTag = 0x50584D42; // 'PXMB'
+constexpr int kOnlinePageSize = 10;
+constexpr float kOnlineTimeoutSeconds = 15.0f;
+constexpr auto kOnlineCacheTTL = std::chrono::seconds(60);
 
 constexpr char const *kFallbackFont = "chatFont.fnt";
 constexpr char const *kThemeIdMonthly = "monthly";
@@ -62,6 +69,36 @@ constexpr char const *kThemeLabels[] = {
 
 constexpr int kThemeCount =
     static_cast<int>(sizeof(kThemeIds) / sizeof(kThemeIds[0]));
+
+struct OfficialLevelInfo {
+  int id;
+  char const *name;
+};
+
+constexpr OfficialLevelInfo kOfficialLevels[] = {
+    {1, "Stereo Madness"},
+    {2, "Back On Track"},
+    {3, "Polargeist"},
+    {4, "Dry Out"},
+    {5, "Base After Base"},
+    {6, "Can't Let Go"},
+    {7, "Jumper"},
+    {8, "Time Machine"},
+    {9, "Cycles"},
+    {10, "xStep"},
+    {11, "Clutterfunk"},
+    {12, "Theory of Everything"},
+    {13, "Electroman Adventures"},
+    {14, "Clubstep"},
+    {15, "Electrodynamix"},
+    {16, "Hexagon Force"},
+    {17, "Blast Processing"},
+    {18, "Theory of Everything 2"},
+    {19, "Geometrical Dominator"},
+    {20, "Deadlocked"},
+    {21, "Fingerdash"},
+    {22, "Dash"},
+};
 
 bool s_suppressNextMainMenuRedirect = false;
 bool s_coldBootPending = false;
@@ -149,8 +186,150 @@ bool sceneTransitionActive() {
   if (!director)
     return false;
   auto *scene = director->getRunningScene();
-  return scene &&
-         typeinfo_cast<cocos2d::CCTransitionScene *>(scene) != nullptr;
+  return scene && typeinfo_cast<cocos2d::CCTransitionScene *>(scene) != nullptr;
+}
+
+std::string formatExactCount(int value) {
+  long long n = static_cast<long long>(value);
+  bool const negative = n < 0;
+  if (negative) {
+    n = -n;
+  }
+  std::string digits = std::to_string(n);
+  std::string out;
+  out.reserve(digits.size() + digits.size() / 3 + 1);
+  if (negative) {
+    out.push_back('-');
+  }
+  std::size_t const len = digits.size();
+  for (std::size_t i = 0; i < len; ++i) {
+    if (i > 0 && (len - i) % 3 == 0) {
+      out.push_back(',');
+    }
+    out.push_back(digits[i]);
+  }
+  return out;
+}
+
+std::string formatCompactCount(int value) {
+  long long n = static_cast<long long>(value);
+  bool const negative = n < 0;
+  if (negative) {
+    n = -n;
+  }
+  char buf[32]{};
+  if (n >= 1000000000LL) {
+    double const scaled = static_cast<double>(n) / 1000000000.0;
+    std::snprintf(buf, sizeof(buf), "%.1fB", scaled);
+  } else if (n >= 1000000LL) {
+    double const scaled = static_cast<double>(n) / 1000000.0;
+    std::snprintf(buf, sizeof(buf), "%.1fM", scaled);
+  } else if (n >= 1000LL) {
+    double const scaled = static_cast<double>(n) / 1000.0;
+    std::snprintf(buf, sizeof(buf), scaled >= 100.0 ? "%.0fK" : "%.1fK",
+                  scaled);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%lld", n);
+  }
+  std::string out = buf;
+  auto const dotZero = out.find(".0");
+  if (dotZero != std::string::npos && dotZero + 2 < out.size()) {
+    char const suffix = out[dotZero + 2];
+    if (suffix == 'K' || suffix == 'M' || suffix == 'B') {
+      out.erase(dotZero, 2);
+    }
+  }
+  if (negative) {
+    out.insert(out.begin(), '-');
+  }
+  return out;
+}
+
+char const *levelLengthLabel(int length) {
+  switch (length) {
+  case 0:
+    return "Tiny";
+  case 1:
+    return "Short";
+  case 2:
+    return "Medium";
+  case 3:
+    return "Long";
+  case 4:
+    return "XL";
+  case 5:
+    return "Plat.";
+  default:
+    return "Unknown";
+  }
+}
+
+int resolveLevelPercent(GJGameLevel *level, int levelId,
+                        GameLevelManager *glm) {
+  int percent = level ? static_cast<int>(level->m_normalPercent) : 0;
+  if (glm && levelId > 0) {
+    if (auto *saved = glm->getSavedLevel(levelId)) {
+      int const savedPercent = static_cast<int>(saved->m_normalPercent);
+      if (savedPercent > percent) {
+        percent = savedPercent;
+      }
+    }
+  }
+  return std::clamp(percent, 0, 100);
+}
+
+bool parsePageInfoString(std::string const &info, int &outTotal,
+                         int &outOffset, int &outAmount) {
+  std::size_t const firstColon = info.find(':');
+  if (firstColon == std::string::npos)
+    return false;
+  std::size_t const secondColon = info.find(':', firstColon + 1);
+  if (secondColon == std::string::npos)
+    return false;
+
+  auto parsePart = [](std::string const &part, int &out) -> bool {
+    if (part.empty())
+      return false;
+    char *endPtr = nullptr;
+    long const val = std::strtol(part.c_str(), &endPtr, 10);
+    if (endPtr == part.c_str() || *endPtr != '\0')
+      return false;
+    out = static_cast<int>(val);
+    return true;
+  };
+
+  int total = 0;
+  int offset = 0;
+  int amount = 0;
+  if (!parsePart(info.substr(0, firstColon), total) ||
+      !parsePart(info.substr(firstColon + 1, secondColon - firstColon - 1),
+                 offset) ||
+      !parsePart(info.substr(secondColon + 1), amount)) {
+    return false;
+  }
+  if (total < 0 || offset < 0)
+    return false;
+  outTotal = total;
+  outOffset = offset;
+  outAmount = amount > 0 ? amount : kOnlinePageSize;
+  return true;
+}
+
+bool hasLevelData(GJGameLevel *level) {
+  return level && !level->m_levelString.empty();
+}
+
+template <typename GLM>
+bool invokeDownloadLevel(GLM *glm, int levelId) {
+  if constexpr (requires { glm->downloadLevel(levelId, false); }) {
+    glm->downloadLevel(levelId, false);
+    return true;
+  } else if constexpr (requires { glm->downloadLevel(levelId, false, 0); }) {
+    glm->downloadLevel(levelId, false, 0);
+    return true;
+  } else {
+    return false;
+  }
 }
 
 } // namespace
@@ -241,6 +420,11 @@ PSPXMBMenu *PSPXMBMenu::create(bool playBoot) {
   return nullptr;
 }
 
+PSPXMBMenu::~PSPXMBMenu() {
+  cancelOnlineRequest();
+  cancelLevelDownload();
+}
+
 bool PSPXMBMenu::init() { return initWithBoot(false); }
 
 bool PSPXMBMenu::initWithBoot(bool playBoot) {
@@ -291,6 +475,9 @@ bool PSPXMBMenu::initWithBoot(bool playBoot) {
 
 void PSPXMBMenu::onEnter() {
   cocos2d::CCLayer::onEnter();
+  if (auto *engine = FMODAudioEngine::sharedEngine()) {
+    engine->stopAllMusic(true);
+  }
   if (!m_modalInputSuspended) {
     this->setKeyboardEnabled(true);
     this->setKeypadEnabled(true);
@@ -298,6 +485,8 @@ void PSPXMBMenu::onEnter() {
 }
 
 void PSPXMBMenu::onExit() {
+  cancelOnlineRequest();
+  cancelLevelDownload();
   this->setKeyboardEnabled(false);
   this->setKeypadEnabled(false);
   cocos2d::CCLayer::onExit();
@@ -305,6 +494,7 @@ void PSPXMBMenu::onExit() {
 
 void PSPXMBMenu::buildDefinitions() {
   m_categories.clear();
+  m_gameSubmenu = GameSubmenu::None;
 
   CategoryDef game;
   game.id = "game";
@@ -319,6 +509,46 @@ void PSPXMBMenu::buildDefinitions() {
        "Create levels and manage your online levels", "", Action::CreatorHub},
       {"icon-garage", "Icon Garage", "Customize your icon, colors and trail",
        "", Action::IconGarage},
+  };
+
+  m_gameItems = game.items;
+
+  m_officialLevelItems.clear();
+  m_officialLevelItems.reserve(24);
+  m_officialLevelItems.push_back({"back-to-game", "Back",
+                                  "Return to the Game menu", "",
+                                  Action::BackToGame});
+  for (auto const &def : kOfficialLevels) {
+    std::string const id = std::to_string(def.id);
+    m_officialLevelItems.push_back({"main-level-" + id, def.name,
+                                    "Official Level " + id, id,
+                                    Action::LaunchOfficialLevel});
+  }
+
+  m_searchOnlineItems = {
+      {"back-to-game", "Back", "Return to the Game menu", "",
+       Action::BackToGame},
+      {"search-downloads", "Downloads", "Browse the most downloaded levels",
+       "downloads", Action::OpenSearchOption},
+      {"search-likes", "Likes", "Browse the most liked levels", "likes",
+       Action::OpenSearchOption},
+      {"search-trending", "Trending", "Browse trending online levels",
+       "trending", Action::OpenSearchOption},
+      {"search-recent", "Recent", "Browse recently uploaded levels", "recent",
+       Action::OpenSearchOption},
+      {"search-magic", "Magic", "Browse magic-tab levels", "magic",
+       Action::OpenSearchOption},
+      {"search-awarded", "Awarded", "Browse star-rated levels", "awarded",
+       Action::OpenSearchOption},
+      {"search-followed", "Followed", "Browse levels from followed creators",
+       "followed", Action::OpenSearchOption},
+      {"search-friends", "Friends", "Browse levels from your friends",
+       "friends", Action::OpenSearchOption},
+      {"search-levels", "Search Levels",
+       "Enter a level, user, ID or use filters", "levels",
+       Action::OpenSearchOption},
+      {"search-lists", "Search Lists", "Open the online level lists search",
+       "lists", Action::OpenSearchOption},
   };
 
   CategoryDef profile;
@@ -1023,8 +1253,11 @@ void PSPXMBMenu::layoutItemContent(ItemVisual &visual, ItemDef const &item) {
   float const maxWidth = std::max(
       80.0f,
       (m_loader->layout().hairlineRightX - submenuTextXNative()) - 10.0f);
-  applyShadowedLabelMetrics(visual.label, displayLabelFor(item),
-                            m_loader->layout().itemLabelHeight, maxWidth);
+  float const titleHeight = visual.hasStatus
+                                ? (m_loader->layout().itemLabelHeight * 0.88f)
+                                : m_loader->layout().itemLabelHeight;
+  applyShadowedLabelMetrics(visual.label, displayLabelFor(item), titleHeight,
+                            maxWidth);
 
   visual.label.setAnchorPoint(cocos2d::CCPoint(0.0f, 0.5f));
   float offsetX = 0.0f;
@@ -1033,7 +1266,17 @@ void PSPXMBMenu::layoutItemContent(ItemVisual &visual, ItemDef const &item) {
         cocos2d::CCPoint(visual.badgeWidthPx * 0.5f, 0.0f));
     offsetX = visual.badgeWidthPx + 5.5f * m_scale;
   }
+  visual.labelOffsetX = offsetX;
   visual.label.setPosition(cocos2d::CCPoint(offsetX, 0.0f));
+
+  if (visual.hasStatus && visual.statusLabel.fg) {
+    applyShadowedLabelMetrics(visual.statusLabel, item.statusLine, 6.8f,
+                              maxWidth);
+    visual.statusLabel.setAnchorPoint(cocos2d::CCPoint(0.0f, 0.5f));
+    visual.statusLabel.setColor(cocos2d::ccColor3B{205, 224, 248});
+    visual.statusLabel.setPosition(
+        cocos2d::CCPoint(offsetX, -6.2f * m_scale));
+  }
 }
 
 void PSPXMBMenu::buildItemVisuals() {
@@ -1064,9 +1307,21 @@ void PSPXMBMenu::buildItemVisuals() {
     }
 
     if (container) {
-      visual.label =
-          createShadowedLabel(container, 1, displayLabelFor(item),
-                              m_loader->layout().itemLabelHeight, 300.0f);
+      float const maxWidth = std::max(
+          80.0f,
+          (m_loader->layout().hairlineRightX - submenuTextXNative()) - 10.0f);
+      bool const hasStatus = !item.statusLine.empty();
+      visual.hasStatus = hasStatus;
+      float const titleHeight = hasStatus
+                                    ? (m_loader->layout().itemLabelHeight * 0.88f)
+                                    : m_loader->layout().itemLabelHeight;
+      visual.label = createShadowedLabel(container, 1, displayLabelFor(item),
+                                         titleHeight, maxWidth);
+      if (hasStatus) {
+        visual.statusLabel =
+            createShadowedLabel(container, 1, item.statusLine, 6.8f, maxWidth);
+        visual.statusLabel.setColor(cocos2d::ccColor3B{205, 224, 248});
+      }
 
       if (item.action == Action::SetTheme) {
         if (auto *dot = cocos2d::CCDrawNode::create()) {
@@ -1092,6 +1347,11 @@ void PSPXMBMenu::rebuildItemVisuals() {
   m_activeSubIconKey.clear();
   updateActiveSubmenuIcon();
   updateItemTargets(false);
+  for (auto &visual : m_itemVisuals) {
+    if (visual.slotVisible) {
+      visual.alphaCurrent = 0.0f;
+    }
+  }
   updateItemVisuals(0.0f);
 }
 
@@ -1233,7 +1493,7 @@ void PSPXMBMenu::updateItemVisuals(float dt) {
   if (!m_loader)
     return;
   float const textX = submenuTextXNative();
-  float const blend = dt > 0.0f ? (1.0f - std::exp(-dt * 11.0f)) : 0.0f;
+  float const blend = dt > 0.0f ? (1.0f - std::exp(-dt * 12.0f)) : 0.0f;
   float const reveal = std::clamp(m_uiReveal, 0.0f, 1.0f);
 
   for (auto &visual : m_itemVisuals) {
@@ -1250,14 +1510,33 @@ void PSPXMBMenu::updateItemVisuals(float dt) {
     if (visual.root) {
       visual.root->setVisible(shown);
       if (shown) {
-        visual.root->setPosition(pspToScreen(textX, visual.yCurrent));
+        float const slideX =
+            (1.0f - std::clamp(visual.alphaCurrent, 0.0f, 1.0f)) * 18.0f;
+        float const activeNudge = visual.slotActive ? 3.5f : 0.0f;
+        visual.root->setPosition(
+            pspToScreen(textX + slideX + activeNudge, visual.yCurrent));
+        visual.root->setScale(visual.slotActive ? 1.045f : 0.96f);
       }
     }
 
-    float const baseOpacity = visual.slotActive ? 255.0f : 190.0f;
+    float const baseOpacity = visual.slotActive ? 255.0f : 185.0f;
     float const opacity =
         std::clamp(visual.alphaCurrent, 0.0f, 1.0f) * baseOpacity * reveal;
     visual.label.setOpacity(static_cast<GLubyte>(std::lround(opacity)));
+    if (visual.hasStatus) {
+      if (visual.slotActive) {
+        visual.label.setPosition(cocos2d::CCPoint(visual.labelOffsetX, 0.0f));
+        visual.statusLabel.setVisible(false);
+      } else {
+        visual.label.setPosition(
+            cocos2d::CCPoint(visual.labelOffsetX, 3.6f * m_scale));
+        visual.statusLabel.setPosition(
+            cocos2d::CCPoint(visual.labelOffsetX, -6.2f * m_scale));
+        visual.statusLabel.setVisible(shown);
+        visual.statusLabel.setOpacity(
+            static_cast<GLubyte>(std::lround(opacity * 0.86f)));
+      }
+    }
 
     if (visual.badge && visual.hasBadge) {
       visual.badge->setVisible(shown);
@@ -1588,6 +1867,7 @@ void PSPXMBMenu::applyThemeSelection(std::string const &themeId) {
 
 void PSPXMBMenu::clearVisualPointers() {
   m_bootNode = nullptr;
+  m_gameBootNode = nullptr;
   m_gradient = nullptr;
   m_backdropSprite = nullptr;
   m_wave = nullptr;
@@ -1647,8 +1927,6 @@ void PSPXMBMenu::rebuildAll() {
 void PSPXMBMenu::reloadLocalAssets() {
   if (!m_loader)
     return;
-  // rebuildAll() destroys the live boot overlay, so restart the intro if a
-  // reload happens while it is still playing.
   bool const bootWasActive = m_bootActive;
   m_loader->reload();
   rebuildAll();
@@ -1657,12 +1935,812 @@ void PSPXMBMenu::reloadLocalAssets() {
   }
 }
 
+int PSPXMBMenu::categoryIndexById(std::string_view id) const {
+  for (int i = 0; i < static_cast<int>(m_categories.size()); ++i) {
+    if (m_categories[i].id == id)
+      return i;
+  }
+  return -1;
+}
+
+void PSPXMBMenu::setCategoryLabel(int categoryIndex, std::string const &label) {
+  if (categoryIndex < 0 ||
+      categoryIndex >= static_cast<int>(m_categories.size()))
+    return;
+  m_categories[categoryIndex].label = label;
+  if (m_loader && categoryIndex < static_cast<int>(m_categoryVisuals.size())) {
+    applyShadowedLabelMetrics(m_categoryVisuals[categoryIndex].label, label,
+                              m_loader->layout().categoryLabelHeight, 130.0f);
+  }
+}
+
+int PSPXMBMenu::gameItemIndexById(std::string_view id) const {
+  for (int i = 0; i < static_cast<int>(m_gameItems.size()); ++i) {
+    if (m_gameItems[i].id == id)
+      return i;
+  }
+  return 0;
+}
+
+int PSPXMBMenu::searchOnlineItemIndexById(std::string_view id) const {
+  for (int i = 0; i < static_cast<int>(m_searchOnlineItems.size()); ++i) {
+    if (m_searchOnlineItems[i].id == id)
+      return i;
+  }
+  return m_searchOnlineItems.size() > 1 ? 1 : 0;
+}
+
+void PSPXMBMenu::openGameSubmenu(GameSubmenu submenu) {
+  int const gameIndex = categoryIndexById("game");
+  if (gameIndex < 0 || submenu == GameSubmenu::None ||
+      submenu == GameSubmenu::OnlineLevels)
+    return;
+  if (m_gameSubmenu == submenu)
+    return;
+
+  std::vector<ItemDef> const &items =
+      (submenu == GameSubmenu::OfficialLevels) ? m_officialLevelItems
+                                               : m_searchOnlineItems;
+  if (items.size() <= 1)
+    return;
+
+  if (m_activeCategory != gameIndex) {
+    setActiveCategory(gameIndex, false);
+    if (m_activeCategory != gameIndex)
+      return;
+  }
+
+  if (m_gameSubmenu != GameSubmenu::None) {
+    closeGameSubmenu(false);
+  }
+
+  m_gameSubmenu = submenu;
+  m_categories[gameIndex].items = items;
+  setCategoryLabel(gameIndex, submenu == GameSubmenu::OfficialLevels
+                                  ? "Official Levels"
+                                  : "Search Online");
+
+  int const lastIndex = (submenu == GameSubmenu::OfficialLevels)
+                            ? m_officialLevelLastIndex
+                            : m_searchOnlineLastIndex;
+  int const itemCount = static_cast<int>(items.size());
+  int index = std::clamp(lastIndex, 0, itemCount - 1);
+  if (itemCount > 1 && index == 0)
+    index = 1;
+
+  m_itemIndexByCategory[gameIndex] = index;
+  m_activeItem = index;
+  m_hasTouched = false;
+  rebuildItemVisuals();
+}
+
+void PSPXMBMenu::closeGameSubmenu(bool refreshVisuals) {
+  if (m_gameSubmenu == GameSubmenu::None)
+    return;
+
+  cancelOnlineRequest();
+  int const gameIndex = categoryIndexById("game");
+  GameSubmenu const closing = m_gameSubmenu;
+  m_gameSubmenu = GameSubmenu::None;
+  m_onlineTabId.clear();
+  m_onlineTabLabel.clear();
+  m_onlineTabReturnId.clear();
+  m_onlineLevels.clear();
+  m_onlineError.clear();
+  m_lastLoadedSearchKey.clear();
+  if (gameIndex < 0)
+    return;
+
+  if (m_activeCategory == gameIndex && m_activeItem > 0) {
+    if (closing == GameSubmenu::OfficialLevels) {
+      m_officialLevelLastIndex = m_activeItem;
+    } else if (closing == GameSubmenu::SearchOnline) {
+      m_searchOnlineLastIndex = m_activeItem;
+    }
+  }
+
+  int const returnIndex = gameItemIndexById(
+      closing == GameSubmenu::OfficialLevels ? "official-levels"
+                                             : "search-online");
+
+  m_categories[gameIndex].items = m_gameItems;
+  m_itemIndexByCategory[gameIndex] = returnIndex;
+  setCategoryLabel(gameIndex, "Game");
+
+  if (refreshVisuals && m_activeCategory == gameIndex) {
+    m_activeItem = returnIndex;
+    m_hasTouched = false;
+    rebuildItemVisuals();
+  }
+}
+
+void PSPXMBMenu::openSearchOnlineMenu() {
+  openGameSubmenu(GameSubmenu::SearchOnline);
+}
+
+void PSPXMBMenu::openSearchOption(std::string_view optionId) {
+  if (optionId == "levels") {
+    changeToScene(LevelSearchLayer::scene(0));
+    return;
+  }
+  if (optionId == "lists") {
+    changeToScene(LevelSearchLayer::scene(1));
+    return;
+  }
+
+  if (optionId == "downloads") {
+    openOnlineLevelsTab("downloads", "Downloads", SearchType::Downloaded);
+  } else if (optionId == "likes") {
+    openOnlineLevelsTab("likes", "Likes", SearchType::MostLiked);
+  } else if (optionId == "trending") {
+    openOnlineLevelsTab("trending", "Trending", SearchType::Trending);
+  } else if (optionId == "recent") {
+    openOnlineLevelsTab("recent", "Recent", SearchType::Recent);
+  } else if (optionId == "magic") {
+    openOnlineLevelsTab("magic", "Magic", SearchType::Magic);
+  } else if (optionId == "awarded") {
+    openOnlineLevelsTab("awarded", "Awarded", SearchType::Awarded);
+  } else if (optionId == "followed") {
+    openOnlineLevelsTab("followed", "Followed", SearchType::Followed);
+  } else if (optionId == "friends") {
+    openOnlineLevelsTab("friends", "Friends", SearchType::Friends);
+  } else {
+    changeToScene(LevelSearchLayer::scene(0));
+  }
+}
+
+std::string PSPXMBMenu::onlineCacheKey(int page) const {
+  return std::to_string(static_cast<int>(m_onlineSearchType)) + ":" +
+         std::to_string(page);
+}
+
+bool PSPXMBMenu::canGoPrevPage() const { return m_onlinePage > 0; }
+
+bool PSPXMBMenu::canGoNextPage() const {
+  if (m_onlineLoading)
+    return false;
+  if (m_onlineHasPageInfo && m_onlineTotalLevels >= 0 && m_onlinePageSize > 0) {
+    return ((m_onlinePage + 1) * m_onlinePageSize) < m_onlineTotalLevels;
+  }
+  return m_onlineHasMore;
+}
+
+std::string PSPXMBMenu::formatOnlineCategoryLabel() const {
+  std::string label = m_onlineTabLabel.empty() ? "Online" : m_onlineTabLabel;
+  int const pageNum = m_onlinePage + 1;
+  if (m_onlineHasPageInfo && m_onlineTotalLevels > 0 && m_onlinePageSize > 0) {
+    int const totalPages =
+        (m_onlineTotalLevels + m_onlinePageSize - 1) / m_onlinePageSize;
+    label += " " + std::to_string(pageNum) + "/" + std::to_string(totalPages);
+  } else {
+    label += " P" + std::to_string(pageNum);
+  }
+  return label;
+}
+
+void PSPXMBMenu::cancelOnlineRequest() {
+  m_onlineLoading = false;
+  m_onlineLoadElapsed = 0.0f;
+  m_pendingSearchKey.clear();
+  if (auto *glm = GameLevelManager::sharedState()) {
+    if (glm->m_levelManagerDelegate ==
+        static_cast<LevelManagerDelegate *>(this)) {
+      glm->m_levelManagerDelegate = nullptr;
+    }
+  }
+}
+
+void PSPXMBMenu::openOnlineLevelsTab(std::string_view tabId,
+                                     std::string_view tabLabel,
+                                     SearchType searchType) {
+  int const gameIndex = categoryIndexById("game");
+  if (gameIndex < 0)
+    return;
+
+  if (m_activeCategory != gameIndex) {
+    setActiveCategory(gameIndex, false);
+    if (m_activeCategory != gameIndex)
+      return;
+  }
+
+  if (m_gameSubmenu == GameSubmenu::SearchOnline && m_activeItem > 0) {
+    m_searchOnlineLastIndex = m_activeItem;
+  }
+
+  m_gameSubmenu = GameSubmenu::OnlineLevels;
+  m_onlineTabId = std::string(tabId);
+  m_onlineTabLabel = std::string(tabLabel);
+  m_onlineTabReturnId = "search-" + m_onlineTabId;
+  m_onlineSearchType = searchType;
+  m_onlinePage = 0;
+  m_onlineTotalLevels = -1;
+  m_onlinePageSize = kOnlinePageSize;
+  m_onlineHasPageInfo = false;
+  m_onlineHasMore = false;
+  m_onlineError.clear();
+  m_onlineLevels.clear();
+  m_lastLoadedSearchKey.clear();
+
+  fetchOnlineLevelsPage(0, false);
+}
+
+void PSPXMBMenu::closeOnlineLevelsSubmenu(bool refreshVisuals) {
+  if (m_gameSubmenu != GameSubmenu::OnlineLevels)
+    return;
+
+  cancelOnlineRequest();
+  int const gameIndex = categoryIndexById("game");
+  if (gameIndex < 0) {
+    m_gameSubmenu = GameSubmenu::None;
+    return;
+  }
+
+  std::string const returnId = m_onlineTabReturnId;
+  int const returnIndex =
+      returnId.empty() ? m_searchOnlineLastIndex
+                       : searchOnlineItemIndexById(returnId);
+
+  m_gameSubmenu = GameSubmenu::SearchOnline;
+  m_onlineTabId.clear();
+  m_onlineTabLabel.clear();
+  m_onlineTabReturnId.clear();
+  m_onlineLevels.clear();
+  m_onlineError.clear();
+  m_lastLoadedSearchKey.clear();
+  m_searchOnlineLastIndex = returnIndex;
+
+  m_categories[gameIndex].items = m_searchOnlineItems;
+  m_itemIndexByCategory[gameIndex] = returnIndex;
+  setCategoryLabel(gameIndex, "Search Online");
+
+  if (refreshVisuals && m_activeCategory == gameIndex) {
+    m_activeItem = returnIndex;
+    m_hasTouched = false;
+    rebuildItemVisuals();
+  }
+}
+
+void PSPXMBMenu::fetchOnlineLevelsPage(int page, bool forceRefresh) {
+  if (m_gameSubmenu != GameSubmenu::OnlineLevels)
+    return;
+  if (page < 0)
+    page = 0;
+
+  cancelOnlineRequest();
+  m_onlinePage = page;
+  m_onlineError.clear();
+  m_lastLoadedSearchKey.clear();
+  m_onlineLevels.clear();
+  m_onlineHasPageInfo = false;
+  m_onlineTotalLevels = -1;
+  m_onlinePageSize = kOnlinePageSize;
+  m_onlineHasMore = false;
+
+  std::string const cacheKey = onlineCacheKey(page);
+  if (!forceRefresh) {
+    auto it = m_onlinePageCache.find(cacheKey);
+    if (it != m_onlinePageCache.end()) {
+      auto const age = std::chrono::steady_clock::now() - it->second.fetchedAt;
+      if (age <= kOnlineCacheTTL) {
+        m_onlineLevels = it->second.levels;
+        m_onlineTotalLevels = it->second.totalLevels;
+        m_onlinePageSize =
+            it->second.pageSize > 0 ? it->second.pageSize : kOnlinePageSize;
+        m_onlineHasPageInfo = it->second.hasPageInfo;
+        m_onlineHasMore = it->second.hasMore;
+        rebuildOnlineLevelItems(false);
+        return;
+      }
+      m_onlinePageCache.erase(it);
+    }
+  }
+
+  auto *glm = GameLevelManager::sharedState();
+  auto *searchObj = GJSearchObject::create(m_onlineSearchType);
+  if (!glm || !searchObj) {
+    m_onlineError = "Online search service is unavailable.";
+    rebuildOnlineLevelItems(false);
+    return;
+  }
+
+  searchObj->m_page = page;
+  char const *rawKey = searchObj->getKey();
+  m_pendingSearchKey = rawKey ? std::string(rawKey) : std::string{};
+  m_onlineLoading = true;
+  m_onlineLoadElapsed = 0.0f;
+
+  rebuildOnlineLevelItems(false);
+
+  glm->m_levelManagerDelegate = static_cast<LevelManagerDelegate *>(this);
+  glm->getOnlineLevels(searchObj);
+}
+
+std::vector<PSPXMBMenu::ItemDef> PSPXMBMenu::buildOnlineLevelItems() const {
+  std::vector<ItemDef> items;
+  items.reserve(kOnlinePageSize + 3);
+
+  std::string pageSuffix;
+  if (m_onlineHasPageInfo && m_onlineTotalLevels > 0 && m_onlinePageSize > 0) {
+    int const totalPages =
+        (m_onlineTotalLevels + m_onlinePageSize - 1) / m_onlinePageSize;
+    pageSuffix = " of " + std::to_string(totalPages);
+  }
+
+  if (m_onlineLoading) {
+    std::string const label =
+        "Loading Page " + std::to_string(m_onlinePage + 1) + "...";
+    std::string const status =
+        "Fetching " + m_onlineTabLabel + " levels from server...";
+    items.push_back({"online-loading", label, status, "",
+                     Action::RetryOnlinePage, status});
+  } else if (!m_onlineError.empty()) {
+    items.push_back({"online-retry", "Retry Loading", m_onlineError, "",
+                     Action::RetryOnlinePage, "Press Enter to retry"});
+  } else if (m_onlineLevels.empty()) {
+    std::string const subtitle =
+        "No levels returned on page " + std::to_string(m_onlinePage + 1);
+    items.push_back({"online-empty", "No Levels Found", subtitle, "",
+                     Action::RetryOnlinePage, "Press Enter to reload"});
+  } else {
+    auto *glm = GameLevelManager::sharedState();
+    int const count = std::min(static_cast<int>(m_onlineLevels.size()),
+                               kOnlinePageSize);
+    for (int i = 0; i < count; ++i) {
+      GJGameLevel *level = m_onlineLevels[i].data();
+      if (!level)
+        continue;
+
+      int const rank = m_onlinePage * kOnlinePageSize + i + 1;
+      int const levelId = static_cast<int>(level->m_levelID);
+      std::string name = level->m_levelName;
+      if (name.empty()) {
+        name = "Unnamed Level";
+      }
+
+      int const downloads = level->m_downloads;
+      int const likes = level->m_likes;
+      char const *lengthStr = levelLengthLabel(level->m_levelLength);
+      int const percent = resolveLevelPercent(level, levelId, glm);
+
+      std::string const compactStatus =
+          "DL " + formatCompactCount(downloads) + " | Likes " +
+          formatCompactCount(likes) + " | " + lengthStr + " | " +
+          std::to_string(percent) + "%";
+      std::string const fullStatus =
+          "DL " + formatExactCount(downloads) + " | Likes " +
+          formatExactCount(likes) + " | " + lengthStr + " | " +
+          std::to_string(percent) + "%";
+
+      items.push_back({"online-level-" + std::to_string(levelId > 0 ? levelId : rank),
+                       std::to_string(rank) + ". " + name, fullStatus,
+                       std::to_string(i), Action::OpenOnlineLevel,
+                       compactStatus});
+    }
+  }
+
+  // Pagination controls followed by Back at the bottom.
+  bool const hasNext = canGoNextPage();
+  std::string nextSubtitle;
+  std::string nextStatus;
+  if (m_onlineLoading) {
+    nextSubtitle = "Wait for current page to finish loading";
+    nextStatus = "Loading...";
+  } else if (hasNext) {
+    nextSubtitle =
+        "Go to page " + std::to_string(m_onlinePage + 2) + pageSuffix;
+    nextStatus = "Page " + std::to_string(m_onlinePage + 2) + pageSuffix;
+  } else {
+    nextSubtitle = "No more pages in " + m_onlineTabLabel;
+    nextStatus = "Last page";
+  }
+  items.push_back({"online-next-page", "Next Page", nextSubtitle, "",
+                   Action::OnlineNextPage, nextStatus});
+
+  bool const hasPrev = canGoPrevPage();
+  std::string const prevSubtitle =
+      hasPrev ? ("Go to page " + std::to_string(m_onlinePage) + pageSuffix)
+              : "Already on page 1";
+  std::string const prevStatus =
+      hasPrev ? ("Page " + std::to_string(m_onlinePage) + pageSuffix)
+              : "Page 1";
+  items.push_back({"online-prev-page", "Back Page", prevSubtitle, "",
+                   Action::OnlinePrevPage, prevStatus});
+
+  items.push_back({"back-to-search-online", "Back", "Return to Search Online",
+                   "", Action::BackToSearchOnline,
+                   "Return to Search Online"});
+
+  return items;
+}
+
+void PSPXMBMenu::rebuildOnlineLevelItems(bool preserveSelection) {
+  int const gameIndex = categoryIndexById("game");
+  if (gameIndex < 0 || m_gameSubmenu != GameSubmenu::OnlineLevels)
+    return;
+
+  std::vector<ItemDef> items = buildOnlineLevelItems();
+  int const itemCount = static_cast<int>(items.size());
+  int nextIndex = preserveSelection ? m_activeItem : 0;
+  nextIndex = std::clamp(nextIndex, 0, std::max(0, itemCount - 1));
+
+  m_categories[gameIndex].items = std::move(items);
+  setCategoryLabel(gameIndex, formatOnlineCategoryLabel());
+  m_itemIndexByCategory[gameIndex] = nextIndex;
+  m_activeItem = nextIndex;
+  m_hasTouched = false;
+  rebuildItemVisuals();
+}
+
+void PSPXMBMenu::loadLevelsFinished(cocos2d::CCArray *levels, char const *key) {
+  handleOnlineLevelsLoaded(levels, key);
+}
+
+void PSPXMBMenu::loadLevelsFinished(cocos2d::CCArray *levels, char const *key,
+                                    int) {
+  handleOnlineLevelsLoaded(levels, key);
+}
+
+void PSPXMBMenu::loadLevelsFailed(char const *key) {
+  handleOnlineLevelsFailed(key);
+}
+
+void PSPXMBMenu::loadLevelsFailed(char const *key, int) {
+  handleOnlineLevelsFailed(key);
+}
+
+void PSPXMBMenu::setupPageInfo(std::string info, char const *key) {
+  handleOnlinePageInfo(info, key);
+}
+
+void PSPXMBMenu::handleOnlineLevelsLoaded(cocos2d::CCArray *levels,
+                                          char const *key) {
+  if (m_exiting || m_gameSubmenu != GameSubmenu::OnlineLevels ||
+      !m_onlineLoading)
+    return;
+  if (!m_pendingSearchKey.empty() && (!key || m_pendingSearchKey != key))
+    return;
+
+  m_lastLoadedSearchKey = m_pendingSearchKey;
+  m_onlineLoading = false;
+  m_onlineLoadElapsed = 0.0f;
+  m_pendingSearchKey.clear();
+  m_onlineError.clear();
+
+  if (auto *glm = GameLevelManager::sharedState()) {
+    if (glm->m_levelManagerDelegate ==
+        static_cast<LevelManagerDelegate *>(this)) {
+      glm->m_levelManagerDelegate = nullptr;
+    }
+  }
+
+  m_onlineLevels.clear();
+  if (levels) {
+    m_onlineLevels.reserve(kOnlinePageSize);
+    for (auto obj : CCArrayExt(levels)) {
+      if (auto *lvl = typeinfo_cast<GJGameLevel *>(obj)) {
+        m_onlineLevels.emplace_back(lvl);
+        if (static_cast<int>(m_onlineLevels.size()) >= kOnlinePageSize) {
+          break;
+        }
+      }
+    }
+  }
+
+  if (m_onlineHasPageInfo && m_onlineTotalLevels >= 0 && m_onlinePageSize > 0) {
+    m_onlineHasMore =
+        ((m_onlinePage + 1) * m_onlinePageSize) < m_onlineTotalLevels;
+  } else {
+    m_onlineHasMore =
+        static_cast<int>(m_onlineLevels.size()) >= kOnlinePageSize;
+  }
+
+  OnlinePageCacheEntry entry;
+  entry.levels = m_onlineLevels;
+  entry.totalLevels = m_onlineTotalLevels;
+  entry.pageSize = m_onlinePageSize;
+  entry.hasPageInfo = m_onlineHasPageInfo;
+  entry.hasMore = m_onlineHasMore;
+  entry.fetchedAt = std::chrono::steady_clock::now();
+  m_onlinePageCache[onlineCacheKey(m_onlinePage)] = std::move(entry);
+
+  rebuildOnlineLevelItems(false);
+}
+
+void PSPXMBMenu::handleOnlineLevelsFailed(char const *key) {
+  if (m_exiting || m_gameSubmenu != GameSubmenu::OnlineLevels ||
+      !m_onlineLoading)
+    return;
+  if (!m_pendingSearchKey.empty() && key && m_pendingSearchKey != key)
+    return;
+
+  m_onlineLoading = false;
+  m_onlineLoadElapsed = 0.0f;
+  m_pendingSearchKey.clear();
+  m_onlineLevels.clear();
+  m_onlineError = "Failed to load levels. Press Enter to retry.";
+
+  if (auto *glm = GameLevelManager::sharedState()) {
+    if (glm->m_levelManagerDelegate ==
+        static_cast<LevelManagerDelegate *>(this)) {
+      glm->m_levelManagerDelegate = nullptr;
+    }
+  }
+
+  rebuildOnlineLevelItems(false);
+}
+
+void PSPXMBMenu::handleOnlinePageInfo(std::string const &info,
+                                      char const *key) {
+  if (m_exiting || m_gameSubmenu != GameSubmenu::OnlineLevels)
+    return;
+  bool const matchesPending =
+      !m_pendingSearchKey.empty() && key && m_pendingSearchKey == key;
+  bool const matchesLast =
+      !m_lastLoadedSearchKey.empty() && key && m_lastLoadedSearchKey == key;
+  bool const allowUnkeyed =
+      m_pendingSearchKey.empty() && m_lastLoadedSearchKey.empty();
+  if (!matchesPending && !matchesLast && !allowUnkeyed)
+    return;
+
+  int total = 0;
+  int offset = 0;
+  int amount = kOnlinePageSize;
+  if (!parsePageInfoString(info, total, offset, amount))
+    return;
+
+  m_onlineTotalLevels = total;
+  m_onlinePageSize = amount;
+  m_onlineHasPageInfo = true;
+  m_onlineHasMore = (offset + amount) < total;
+
+  auto cacheIt = m_onlinePageCache.find(onlineCacheKey(m_onlinePage));
+  if (cacheIt != m_onlinePageCache.end()) {
+    cacheIt->second.totalLevels = total;
+    cacheIt->second.pageSize = amount;
+    cacheIt->second.hasPageInfo = true;
+    cacheIt->second.hasMore = m_onlineHasMore;
+  }
+
+  if (!m_onlineLoading) {
+    rebuildOnlineLevelItems(true);
+  }
+}
+
+void PSPXMBMenu::cancelLevelDownload() {
+  m_pendingLevelDownload = false;
+  m_onlineDownloadElapsed = 0.0f;
+  if (auto *glm = GameLevelManager::sharedState()) {
+    if (glm->m_levelDownloadDelegate ==
+        static_cast<LevelDownloadDelegate *>(this)) {
+      glm->m_levelDownloadDelegate = nullptr;
+    }
+  }
+}
+
+void PSPXMBMenu::levelDownloadFinished(GJGameLevel *level) {
+  if (!m_gameBootActive || !m_pendingLevelDownload)
+    return;
+  if (level && m_pendingLevelId > 0 &&
+      static_cast<int>(level->m_levelID) != m_pendingLevelId) {
+    return;
+  }
+
+  cancelLevelDownload();
+
+  GJGameLevel *playable = level;
+  if (!hasLevelData(playable) && m_pendingLevelId > 0) {
+    if (auto *glm = GameLevelManager::sharedState()) {
+      auto *saved = glm->getSavedLevel(m_pendingLevelId);
+      if (hasLevelData(saved)) {
+        playable = saved;
+      }
+    }
+  }
+
+  if (!hasLevelData(playable)) {
+    failGameBoot("Could not load that level's data. Please try again.");
+    return;
+  }
+
+  m_pendingLevel = playable;
+  if (m_gameBootTimerDone) {
+    launchPendingPlayLayer();
+  }
+}
+
+void PSPXMBMenu::levelDownloadFailed(int levelId) {
+  if (!m_gameBootActive || !m_pendingLevelDownload)
+    return;
+  if (m_pendingLevelId > 0 && levelId > 0 && levelId != m_pendingLevelId)
+    return;
+
+  failGameBoot("Could not download that level right now. Please try again.");
+}
+
+void PSPXMBMenu::openOnlineLevel(int index) {
+  if (m_exiting || m_gameBootActive)
+    return;
+  if (index < 0 || index >= static_cast<int>(m_onlineLevels.size()))
+    return;
+
+  GJGameLevel *level = m_onlineLevels[index].data();
+  if (!level)
+    return;
+
+  int const levelId = static_cast<int>(level->m_levelID);
+  GJGameLevel *playable = nullptr;
+  if (hasLevelData(level)) {
+    playable = level;
+  } else if (levelId > 0) {
+    if (auto *glm = GameLevelManager::sharedState()) {
+      if (auto *saved = glm->getSavedLevel(levelId); hasLevelData(saved)) {
+        playable = saved;
+      }
+    }
+  }
+
+  if (playable) {
+    startGameBoot(playable, levelId, false);
+    return;
+  }
+
+  if (levelId <= 0) {
+    if (auto *alert = FLAlertLayer::create(
+            "Level Unavailable",
+            "That online level could not be started right now.", "OK")) {
+      beginModal(alert);
+      alert->show();
+    }
+    return;
+  }
+
+  startGameBoot(level, levelId, true);
+}
+
+void PSPXMBMenu::startOfficialLevel(int levelId) {
+  if (m_exiting || m_gameBootActive || levelId <= 0)
+    return;
+
+  auto *glm = GameLevelManager::sharedState();
+  auto *level = glm ? glm->getMainLevel(levelId, false) : nullptr;
+  if (!level) {
+    if (auto *alert = FLAlertLayer::create(
+            "Level Unavailable",
+            "That official level could not be started right now.", "OK")) {
+      beginModal(alert);
+      alert->show();
+    }
+    return;
+  }
+
+  startGameBoot(level, levelId, false);
+}
+
+void PSPXMBMenu::startGameBoot(GJGameLevel *level, int levelId,
+                               bool needsDownload) {
+  if (m_exiting || m_gameBootActive || !level)
+    return;
+
+  m_pendingLevelId = levelId;
+  m_pendingLevel = level;
+  m_pendingLevelDownload = needsDownload;
+  m_gameBootActive = true;
+  m_gameBootTimerDone = false;
+  m_onlineDownloadElapsed = 0.0f;
+  finishExiting();
+
+  if (needsDownload) {
+    auto *glm = GameLevelManager::sharedState();
+    if (!glm) {
+      failGameBoot("Online download service is unavailable.");
+      return;
+    }
+    glm->m_levelDownloadDelegate = static_cast<LevelDownloadDelegate *>(this);
+    if (!invokeDownloadLevel(glm, levelId)) {
+      failGameBoot("Online level downloads are unavailable in this build.");
+      return;
+    }
+    if (!m_gameBootActive) {
+      return;
+    }
+  }
+
+  if (auto *engine = FMODAudioEngine::sharedEngine()) {
+    engine->stopAllMusic(true);
+  }
+  playSfx("launch");
+
+  m_gameBootNode = XMBGameBootNode::create();
+  if (!m_gameBootNode) {
+    m_gameBootTimerDone = true;
+    if (!m_pendingLevelDownload) {
+      launchPendingPlayLayer();
+    }
+    return;
+  }
+  this->addChild(m_gameBootNode, 500);
+  this->scheduleOnce(schedule_selector(PSPXMBMenu::finishGameBoot),
+                     XMBGameBootNode::kDuration);
+}
+
+void PSPXMBMenu::failGameBoot(char const *message) {
+  cancelLevelDownload();
+  this->unschedule(schedule_selector(PSPXMBMenu::finishGameBoot));
+
+  m_gameBootActive = false;
+  m_gameBootTimerDone = false;
+  m_pendingLevel = nullptr;
+  m_pendingLevelId = 0;
+
+  if (m_gameBootNode) {
+    m_gameBootNode->removeFromParentAndCleanup(true);
+    m_gameBootNode = nullptr;
+  }
+
+  m_exiting = false;
+  m_hasTouched = false;
+
+  if (auto *alert = FLAlertLayer::create("Level Unavailable", message, "OK")) {
+    beginModal(alert);
+    alert->show();
+  }
+}
+
+void PSPXMBMenu::launchPendingPlayLayer() {
+  if (!m_gameBootActive)
+    return;
+
+  cancelLevelDownload();
+  this->unschedule(schedule_selector(PSPXMBMenu::finishGameBoot));
+
+  geode::Ref<GJGameLevel> level = m_pendingLevel;
+  int const levelId = m_pendingLevelId;
+  if (!level && levelId > 0) {
+    if (auto *glm = GameLevelManager::sharedState()) {
+      level = glm->getMainLevel(levelId, false);
+    }
+  }
+
+  auto *scene = level ? PlayLayer::scene(level.data(), false) : nullptr;
+  if (!scene) {
+    failGameBoot("That level could not be started right now.");
+    return;
+  }
+
+  m_gameBootActive = false;
+  m_gameBootTimerDone = false;
+  m_pendingLevel = nullptr;
+  m_pendingLevelId = 0;
+  m_gameBootNode = nullptr;
+
+  auto *transition = cocos2d::CCTransitionFade::create(0.25f, scene);
+  if (transition) {
+    cocos2d::CCDirector::sharedDirector()->replaceScene(transition);
+  } else {
+    cocos2d::CCDirector::sharedDirector()->replaceScene(scene);
+  }
+}
+
+void PSPXMBMenu::finishGameBoot(float) {
+  if (!m_gameBootActive)
+    return;
+  m_gameBootTimerDone = true;
+  if (m_pendingLevelDownload)
+    return;
+  launchPendingPlayLayer();
+}
+
 void PSPXMBMenu::setActiveCategory(int index, bool playSound) {
   int const count = static_cast<int>(m_categories.size());
   if (count == 0 || index < 0 || index >= count)
     return;
   if (index == m_activeCategory)
     return;
+
+  if (m_gameSubmenu != GameSubmenu::None &&
+      index != categoryIndexById("game")) {
+    closeGameSubmenu(false);
+  }
 
   int const previous = m_activeCategory;
   m_activeCategory = index;
@@ -1737,15 +2815,72 @@ void PSPXMBMenu::activateCurrentItem() {
     return;
   }
 
+  if (item.action == Action::LaunchOfficialLevel) {
+    int const levelId =
+        item.argument.empty() ? 0 : std::atoi(item.argument.c_str());
+    startOfficialLevel(levelId);
+    return;
+  }
+
+  if (item.action == Action::OpenOnlineLevel) {
+    openOnlineLevel(
+        item.argument.empty() ? -1 : std::atoi(item.argument.c_str()));
+    return;
+  }
+
+  if (item.action == Action::BackToGame) {
+    playSfx("cancel");
+    closeGameSubmenu(true);
+    return;
+  }
+
+  if (item.action == Action::BackToSearchOnline) {
+    playSfx("cancel");
+    closeOnlineLevelsSubmenu(true);
+    return;
+  }
+
+  if (item.action == Action::OnlineNextPage) {
+    if (canGoNextPage()) {
+      playSfx("confirm");
+      fetchOnlineLevelsPage(m_onlinePage + 1, false);
+    } else {
+      playSfx("cancel");
+    }
+    return;
+  }
+
+  if (item.action == Action::OnlinePrevPage) {
+    if (canGoPrevPage()) {
+      playSfx("confirm");
+      fetchOnlineLevelsPage(m_onlinePage - 1, false);
+    } else {
+      playSfx("cancel");
+    }
+    return;
+  }
+
+  if (item.action == Action::RetryOnlinePage) {
+    if (!m_onlineLoading) {
+      playSfx("confirm");
+      fetchOnlineLevelsPage(m_onlinePage, true);
+    }
+    return;
+  }
+
   playSfx("confirm");
 
   switch (item.action) {
   case Action::OfficialLevels:
-    changeToScene(LevelSelectLayer::scene(0));
+    openGameSubmenu(GameSubmenu::OfficialLevels);
     break;
   case Action::SearchOnline:
-    changeToScene(LevelSearchLayer::scene(0));
+    openSearchOnlineMenu();
     break;
+  case Action::OpenSearchOption:
+    openSearchOption(item.argument);
+    break;
+
   case Action::CreatorHub:
     changeToScene(CreatorLayer::scene());
     break;
@@ -1770,11 +2905,19 @@ void PSPXMBMenu::activateCurrentItem() {
   case Action::ReplayStartup:
   case Action::SetTheme:
   case Action::ExitMenu:
+  case Action::LaunchOfficialLevel:
+  case Action::OpenOnlineLevel:
+  case Action::BackToGame:
+  case Action::OnlineNextPage:
+  case Action::OnlinePrevPage:
+  case Action::BackToSearchOnline:
+  case Action::RetryOnlinePage:
     break;
   }
 }
 
 void PSPXMBMenu::finishExiting() {
+  cancelOnlineRequest();
   m_exiting = true;
   m_hasTouched = false;
 }
@@ -1789,6 +2932,7 @@ void PSPXMBMenu::changeToScene(cocos2d::CCScene *nextScene) {
     }
     return;
   }
+  cancelLevelDownload();
   finishExiting();
   auto *transition = cocos2d::CCTransitionFade::create(0.25f, nextScene);
   if (transition) {
@@ -1801,6 +2945,7 @@ void PSPXMBMenu::changeToScene(cocos2d::CCScene *nextScene) {
 void PSPXMBMenu::exitToMainMenu() {
   if (m_exiting)
     return;
+  cancelLevelDownload();
   finishExiting();
   pspxmb::suppressNextMainMenuRedirect();
 
@@ -1815,6 +2960,16 @@ void PSPXMBMenu::exitToMainMenu() {
 void PSPXMBMenu::handleBack() {
   if (m_exiting || m_modalInputSuspended)
     return;
+  if (m_gameSubmenu == GameSubmenu::OnlineLevels) {
+    playSfx("cancel");
+    closeOnlineLevelsSubmenu(true);
+    return;
+  }
+  if (m_gameSubmenu != GameSubmenu::None) {
+    playSfx("cancel");
+    closeGameSubmenu(true);
+    return;
+  }
   playSfx("cancel");
   exitToMainMenu();
 }
@@ -2149,6 +3304,13 @@ void PSPXMBMenu::update(float dt) {
   if (m_modalInputSuspended) {
     updateModalState();
   }
+  if (m_gameBootActive && m_pendingLevelDownload) {
+    m_onlineDownloadElapsed += std::min(std::max(dt, 0.0f), 0.1f);
+    if (m_onlineDownloadElapsed >= kOnlineTimeoutSeconds) {
+      failGameBoot("Level download timed out. Please try again.");
+      return;
+    }
+  }
   if (m_exiting)
     return;
 
@@ -2164,6 +3326,16 @@ void PSPXMBMenu::update(float dt) {
   if (m_batteryAccumulator >= 5.0f) {
     m_batteryAccumulator = 0.0f;
     refreshBattery(true);
+  }
+
+  if (m_onlineLoading) {
+    m_onlineLoadElapsed += std::min(std::max(dt, 0.0f), 0.1f);
+    if (m_onlineLoadElapsed >= kOnlineTimeoutSeconds) {
+      cancelOnlineRequest();
+      m_onlineLevels.clear();
+      m_onlineError = "Request timed out. Press Enter to retry.";
+      rebuildOnlineLevelItems(false);
+    }
   }
 
   if (m_bootActive) {

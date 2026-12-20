@@ -26,11 +26,6 @@ std::string currentEntryMode() {
   return Mod::get()->getSettingValue<std::string>("entry-mode");
 }
 
-// Older builds ignored entry-mode and always replaced the main menu. The old
-// default was "PSP Button", so saved settings from those builds would otherwise
-// stop the startup sequence (black loading -> intro -> XMB) from ever running.
-// Migrate that stale default exactly once; the button mode can still be chosen
-// again in the mod settings afterwards.
 void migrateLegacyEntryMode() {
   auto *mod = Mod::get();
   if (mod->getSavedValue<bool>("entry-mode-v2-migrated", false))
@@ -126,8 +121,6 @@ void blackOutLoadingLayer(LoadingLayer *layer) {
   if (!layer)
     return;
 
-  // Hide GD's loading logo, background, and progress bar. The opaque cover above
-  // them also catches any loading widgets that are added after this hook runs.
   for (auto *node : layer->getChildrenExt()) {
     if (node && node->getID() != kBlackLoadingId) {
       node->setVisible(false);
@@ -142,9 +135,6 @@ void blackOutLoadingLayer(LoadingLayer *layer) {
 $on_mod(Loaded) {
   migrateLegacyEntryMode();
   if (currentEntryMode() == kEntryReplace) {
-    // Arm the startup sequence as soon as the mod loads so the first main menu
-    // always gets black loading -> intro -> XMB, even if the loading hook's
-    // reload flag differs from what we expect.
     pspxmb::markColdBootPending();
   }
 }
@@ -158,9 +148,6 @@ class $modify(PSPLoadingLayer, LoadingLayer) {
     if (!LoadingLayer::init(fromReload))
       return false;
 
-    // The startup sequence belongs to Replace Main Menu mode. Only loading
-    // screens shown before the startup intro has been consumed are blacked out;
-    // later reload loading screens stay ordinary GD loading screens.
     bool const replaceMode = currentEntryMode() == kEntryReplace;
 
     if (replaceMode && !fromReload) {
@@ -206,22 +193,15 @@ class $modify(PSPMenuLayer, MenuLayer) {
             coldBootPending &&
             Mod::get()->getSettingValue<bool>("play-boot-animation");
 
-        // Cover the Geometry Dash menu immediately: the hand-off from the black
-        // loading screen to the PSP auto-start must not flash the GD UI.
         coverWithBlack(this, kBlackHandoffId);
 
-        if (m_fields->shouldPlayBoot) {
-          if (auto *engine = FMODAudioEngine::sharedEngine()) {
-            engine->stopAllMusic(true);
-          }
+        // Keep GD's menu music stopped whenever entering/returning to PSP XMB.
+        if (auto *engine = FMODAudioEngine::sharedEngine()) {
+          engine->stopAllMusic(true);
         }
 
-        // GD can create the MenuLayer inside a CCTransitionScene (for example
-        // when backing out of LevelSelectLayer). Replacing a running transition
-        // with another transition skips the new scene's onEnter and leaves a
-        // black screen, so poll until our menu scene is actually the running
-        // scene and only then do the hand-off.
-        this->schedule(schedule_selector(PSPMenuLayer::redirectToPspScene), 0.0f);
+        this->schedule(schedule_selector(PSPMenuLayer::redirectToPspScene),
+                       0.0f);
         m_fields->redirectScheduled = true;
       }
       return true;
@@ -238,7 +218,8 @@ class $modify(PSPMenuLayer, MenuLayer) {
     if (this->getChildByIDRecursive("psp-xmb-button"))
       return;
 
-    auto *menu = typeinfo_cast<cocos2d::CCMenu *>(this->getChildByID("main-menu"));
+    auto *menu =
+        typeinfo_cast<cocos2d::CCMenu *>(this->getChildByID("main-menu"));
     auto *playButton = menu ? menu->getChildByID("play-button") : nullptr;
     auto *editorButton = menu ? menu->getChildByID("editor-button") : nullptr;
 
@@ -246,18 +227,17 @@ class $modify(PSPMenuLayer, MenuLayer) {
     bool placedInMainMenu = false;
     if (menu && editorButton) {
       if (playButton) {
-        // Continue the same direction/step the Play -> Create pair uses.
         cocos2d::CCPoint const step =
             editorButton->getPosition() - playButton->getPosition();
         buttonPos = editorButton->getPosition() + step;
       } else {
-        buttonPos = editorButton->getPosition() + cocos2d::CCPoint(0.0f, -60.0f);
+        buttonPos =
+            editorButton->getPosition() + cocos2d::CCPoint(0.0f, -60.0f);
       }
       placedInMainMenu = true;
     }
 
     if (!placedInMainMenu) {
-      // Node IDs unavailable: use our own menu and a safe corner position.
       menu = cocos2d::CCMenu::create();
       if (!menu)
         return;
@@ -265,8 +245,7 @@ class $modify(PSPMenuLayer, MenuLayer) {
       menu->setID("psp-xmb-fallback-menu");
       this->addChild(menu, 10);
 
-      auto const winSize =
-          cocos2d::CCDirector::sharedDirector()->getWinSize();
+      auto const winSize = cocos2d::CCDirector::sharedDirector()->getWinSize();
       buttonPos = cocos2d::CCPoint(70.0f, winSize.height - 70.0f);
     }
 
@@ -291,8 +270,6 @@ class $modify(PSPMenuLayer, MenuLayer) {
     if (!m_fields->redirectScheduled)
       return;
 
-    // Keep waiting while GD's own transition (or some other scene) is still
-    // running. Replacing the scene during that time breaks the director state.
     if (!isOwnSceneRunning(this)) {
       return;
     }
@@ -301,8 +278,6 @@ class $modify(PSPMenuLayer, MenuLayer) {
     m_fields->redirectScheduled = false;
 
     if (!openPspScene(m_fields->shouldPlayBoot)) {
-      // Let the player see the error alert on a usable menu instead of leaving
-      // the Geometry Dash menu permanently blacked out.
       removeBlackCover(this, kBlackHandoffId);
     }
   }
