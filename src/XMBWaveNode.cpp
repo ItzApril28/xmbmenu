@@ -165,10 +165,16 @@ void XMBWaveNode::rebuildMesh() {
   int segments = static_cast<int>(width / 12.0f);
   segments = std::clamp(segments, 64, 128);
 
-  std::vector<Vertex> sheets;
-  std::vector<Vertex> glints;
-  sheets.reserve(static_cast<std::size_t>(segments) * 140u);
-  glints.reserve(static_cast<std::size_t>(segments) * 32u);
+  m_sheetsScratch.clear();
+  m_glintsScratch.clear();
+  auto &sheets = m_sheetsScratch;
+  auto &glints = m_glintsScratch;
+  if (sheets.capacity() < static_cast<std::size_t>(segments) * 140u) {
+    sheets.reserve(static_cast<std::size_t>(segments) * 140u);
+  }
+  if (glints.capacity() < static_cast<std::size_t>(segments) * 32u) {
+    glints.reserve(static_cast<std::size_t>(segments) * 32u);
+  }
 
   FloatColor const washColor = toFloatColor(m_colorPrimary);
   FloatColor const rimBase = toFloatColor(m_colorSecondary);
@@ -297,8 +303,14 @@ void XMBWaveNode::draw() {
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
     std::size_t const bytes = m_vertices.size() * sizeof(Vertex);
     if (static_cast<GLsizeiptr>(bytes) > 0) {
-      glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(bytes),
-                   m_vertices.data(), GL_DYNAMIC_DRAW);
+      if (bytes > m_vboCapacity) {
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(bytes),
+                     m_vertices.data(), GL_DYNAMIC_DRAW);
+        m_vboCapacity = bytes;
+      } else {
+        glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(bytes),
+                        m_vertices.data());
+      }
       usingVbo = true;
     }
   }

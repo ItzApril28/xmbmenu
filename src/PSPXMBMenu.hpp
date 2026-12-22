@@ -53,7 +53,7 @@ public:
   void loadLevelsFinished(cocos2d::CCArray *levels, char const *key,
                           int type) override;
   void loadLevelsFailed(char const *key, int type) override;
-  void setupPageInfo(std::string info, char const *key);
+  void setupPageInfo(std::string info, char const *key) override;
 
   // LevelDownloadDelegate callbacks (Geode v5 / GD 2.2091 signatures).
   void levelDownloadFinished(GJGameLevel *level) override;
@@ -90,7 +90,22 @@ private:
     LaunchOfficialLevel,
     BackToGame,
     OpenSearchOption,
+    OpenCreatorOption,
+    CreateNewLevel,
+    OpenLocalLevel,
+    OpenSavedLevel,
+    OpenModOption,
     OpenOnlineLevel,
+    LevelActionPlay,
+    LevelActionModRate,
+    LevelActionInfo,
+    LevelActionBack,
+    ModRateCycleStars,
+    ModRateCycleFeature,
+    ModRateCycleDemon,
+    ModRateSubmit,
+    ModRateSubmitDemon,
+    ModRateBack,
     OnlineNextPage,
     OnlinePrevPage,
     BackToSearchOnline,
@@ -101,6 +116,12 @@ private:
     None,
     OfficialLevels,
     SearchOnline,
+    CreatorHub,
+    MyLevels,
+    SavedLevels,
+    ModTools,
+    LevelActions,
+    ModRate,
     OnlineLevels,
   };
 
@@ -270,13 +291,28 @@ private:
   int categoryIndexById(std::string_view id) const;
   int gameItemIndexById(std::string_view id) const;
   int searchOnlineItemIndexById(std::string_view id) const;
+  int creatorHubItemIndexById(std::string_view id) const;
+  int modToolsItemIndexById(std::string_view id) const;
   void setCategoryLabel(int categoryIndex, std::string const &label);
   void openGameSubmenu(GameSubmenu submenu);
   void closeGameSubmenu(bool refreshVisuals = true);
   void openSearchOnlineMenu();
   void openSearchOption(std::string_view optionId);
+  void openCreatorHubMenu();
+  void openCreatorOption(std::string_view optionId);
+  void openMyLevelsMenu();
+  void openSavedLevelsMenu();
+  void openModToolsMenu();
+  void openModOption(std::string_view optionId);
+  void openModRateForLevel(GJGameLevel *level);
+  void createNewLocalLevel();
+  void openLocalLevelByIndex(int index);
+  void openSavedLevelByIndex(int index);
+  std::vector<ItemDef> buildMyLevelItems() const;
+  std::vector<ItemDef> buildSavedLevelItems() const;
   void openOnlineLevelsTab(std::string_view tabId, std::string_view tabLabel,
-                           SearchType searchType);
+                           SearchType searchType,
+                           GameSubmenu returnSubmenu = GameSubmenu::SearchOnline);
   void closeOnlineLevelsSubmenu(bool refreshVisuals = true);
   void fetchOnlineLevelsPage(int page, bool forceRefresh);
   void cancelOnlineRequest();
@@ -304,6 +340,15 @@ private:
   bool canGoNextPage() const;
   bool canGoPrevPage() const;
   void openOnlineLevel(int index);
+  void launchOnlineLevelDirect(GJGameLevel *level);
+  void openLevelActionsMenu(GJGameLevel *level, int onlineItemIndex);
+  void closeLevelActionsSubmenu(bool refreshVisuals = true);
+  void openModRateMenu(GJGameLevel *level);
+  void closeModRateSubmenu(bool refreshVisuals = true);
+  std::vector<ItemDef> buildModRateItems() const;
+  void rebuildModRateItems(int preserveItem = -1);
+  void submitModRate(bool demonMode);
+  void showLevelInfoPopup(GJGameLevel *level);
   void startOfficialLevel(int levelId);
   void startGameBoot(GJGameLevel *level, int levelId, bool needsDownload);
   void cancelLevelDownload();
@@ -315,14 +360,31 @@ private:
   std::vector<ItemDef> m_gameItems;
   std::vector<ItemDef> m_officialLevelItems;
   std::vector<ItemDef> m_searchOnlineItems;
+  std::vector<ItemDef> m_creatorHubItems;
+  std::vector<ItemDef> m_modToolsItems;
+  std::vector<geode::Ref<GJGameLevel>> m_localLevels;
+  std::vector<geode::Ref<GJGameLevel>> m_savedLevels;
   std::vector<int> m_itemIndexByCategory;
   GameSubmenu m_gameSubmenu = GameSubmenu::None;
   int m_officialLevelLastIndex = 1;
   int m_searchOnlineLastIndex = 1;
+  int m_creatorHubLastIndex = 1;
+  int m_modToolsLastIndex = 1;
+  int m_lastModLevelId = 0;
+  bool m_lastModLevelPlatformer = false;
+  std::string m_lastModLevelName;
+  geode::Ref<GJGameLevel> m_actionLevel;
+  int m_actionLevelOnlineItemIndex = -1;
+  GameSubmenu m_actionReturnSubmenu = GameSubmenu::OnlineLevels;
+  GameSubmenu m_modRateReturnSubmenu = GameSubmenu::LevelActions;
+  int m_modRateStars = 5;
+  int m_modRateFeature = 1; // 0=None, 1=Featured, 2=Epic, 3=Legendary, 4=Mythic
+  int m_modRateDemonDiff = 3; // 1=Hard, 3=Easy, 4=Medium, 5=Insane, 6=Extreme
 
   std::string m_onlineTabId;
   std::string m_onlineTabLabel;
   std::string m_onlineTabReturnId;
+  GameSubmenu m_onlineTabReturnSubmenu = GameSubmenu::SearchOnline;
   SearchType m_onlineSearchType = SearchType::Downloaded;
   int m_onlinePage = 0;
   int m_onlineTotalLevels = -1;

@@ -1,13 +1,13 @@
 #pragma once
 
-// PSP XMB Menu - local asset loader.
+// PSP XMB Menu - asset loader (bundled resources + optional local overrides).
 //
-// Everything loaded by this class comes from
+// Bundled assets live in the mod's packaged resources directory (declared in
+// mod.json). Optional local overrides can be placed in
 //     <Geode config dir>/<mod id>/psp_xmb/
-// and is OPTIONAL.  No firmware-derived file is ever shipped inside the .geode
-// package.  When a file is missing, corrupt, or cannot be decoded, the loader
-// simply returns nullptr / an empty string and the menu falls back to
-// procedural art, GD's built-in fonts and silent audio.
+// When a file is missing, corrupt, or cannot be decoded, the loader simply
+// returns nullptr / an empty string and the menu falls back to procedural art,
+// GD's built-in fonts, and silent audio.
 
 #include <Geode/Geode.hpp>
 #include <cocos2d.h>

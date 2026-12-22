@@ -50,6 +50,8 @@ private:
     void syncContentSize();
 
     std::vector<Vertex> m_vertices;
+    std::vector<Vertex> m_sheetsScratch;
+    std::vector<Vertex> m_glintsScratch;
     std::vector<Batch> m_batches;
     cocos2d::ccColor3B m_colorPrimary{ 82, 190, 255 };
     cocos2d::ccColor3B m_colorSecondary{ 190, 238, 255 };
@@ -58,6 +60,7 @@ private:
     float m_opacity = 1.0f;
     float m_reveal = 1.0f;
     GLuint m_vbo = 0;
+    std::size_t m_vboCapacity = 0;
     bool m_shaderReady = false;
 };
 

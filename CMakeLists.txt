@@ -13,6 +13,9 @@ add_library(${PROJECT_NAME} SHARED
     src/XMBWaveNode.cpp
     src/XMBBootNode.cpp
     src/PSPXMBMenu.cpp
+    src/PSPXMBMenuUI.cpp
+    src/PSPXMBMenuOnline.cpp
+    src/PSPXMBMenuInput.cpp
 )
 
 if (NOT DEFINED ENV{GEODE_SDK})
